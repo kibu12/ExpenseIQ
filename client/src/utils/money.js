@@ -7,12 +7,20 @@ export function rupeesToPaise(value) {
 }
 
 export function paiseToRupees(paise) {
-  return new Intl.NumberFormat('en-IN', {
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(paise / 100)
+  if (!Number.isSafeInteger(paise)) return '0.00'
+  const absolute = Math.abs(paise)
+  const whole = Math.floor(absolute / 100)
+  const fraction = String(absolute % 100).padStart(2, '0')
+  const wholeText = new Intl.NumberFormat('en-IN', {
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
+  }).format(whole)
+  return `${paise < 0 ? '-' : ''}${wholeText}.${fraction}`
 }
 
 export function formatCurrency(paise) {
-  return `₹${paiseToRupees(paise)}`
+  if (!Number.isSafeInteger(paise)) return '₹0.00'
+  return paise < 0
+    ? `-₹${paiseToRupees(Math.abs(paise))}`
+    : `₹${paiseToRupees(paise)}`
 }

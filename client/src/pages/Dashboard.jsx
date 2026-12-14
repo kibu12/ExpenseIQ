@@ -7,6 +7,7 @@ import { listBudgets } from '../api/budgets'
 import { Alert, Loading } from '../components/Feedback'
 import { formatCurrency } from '../utils/money'
 import { formatDate, toLocalMonthBounds } from '../utils/date'
+import { calculateBudgetUtilisation } from '../utils/budget'
 
 export default function Dashboard() {
   const navigate = useNavigate()
@@ -55,7 +56,10 @@ export default function Dashboard() {
   const income = transactions.filter((item) => item.type === 'income')
   const totalIncome = income.reduce((sum, item) => sum + item.amountPaise, 0)
   const totalExpenses = expenses.reduce((sum, item) => sum + item.amountPaise, 0)
-  const totalBudget = budgets.reduce((sum, item) => sum + item.limitPaise, 0)
+  const budgetUtilisation = calculateBudgetUtilisation(expenses, budgets)
+  const budgetUsagePercentage = budgets.length
+    ? `${Math.round(budgetUtilisation.percentage)}%`
+    : 'No budget'
 
   const categoryTotals = expenses.reduce((groups, item) => {
     groups[item.category] = (groups[item.category] || 0) + item.amountPaise
@@ -99,7 +103,7 @@ export default function Dashboard() {
         <Metric title="Income" value={formatCurrency(totalIncome)} icon={TrendingUp} tone="text-emerald-700 bg-emerald-50" />
         <Metric title="Expenses" value={formatCurrency(totalExpenses)} icon={TrendingDown} tone="text-red-700 bg-red-50" />
         <Metric title="Net balance" value={formatCurrency(totalIncome - totalExpenses)} icon={Wallet} tone="text-indigo-700 bg-indigo-50" />
-        <Metric title="Budget usage" value={totalBudget ? `${Math.round((totalExpenses / totalBudget) * 100)}%` : 'No budget'}
+        <Metric title="Budget utilisation" value={budgetUsagePercentage}
           icon={Wallet} tone="text-slate-700 bg-slate-100" />
       </section>
 

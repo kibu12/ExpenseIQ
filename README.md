@@ -118,9 +118,8 @@ npm run build --workspace=client
 npm run lint --workspace=client
 ```
 
-## Phase 2 scope
+## Implementation status
 
-MongoDB models, authentication, validation, centralized errors, transaction and
-budget APIs, and backend tests are implemented. React authentication screens,
-dashboard UI, analytics, deployment, and database-backed frontend integration
-remain out of scope.
+Phase 3 provides the React application, account authentication experience,
+protected navigation, dashboard analytics, transaction management and monthly
+budget management on top of the Phase 2 MongoDB APIs.
