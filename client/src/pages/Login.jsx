@@ -39,39 +39,39 @@ export default function Login() {
     }
   }
 
-  const inputClass = 'mt-1.5 w-full rounded-lg border border-slate-300 bg-white px-3 py-2.5 text-sm text-slate-950 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100'
   return (
     <AuthLayout title="Welcome back" subtitle="Sign in to your ExpenseIQ account">
       <form onSubmit={submit} noValidate className="space-y-5">
         <Alert>{apiError}</Alert>
-        <div>
-          <label htmlFor="email" className="text-sm font-medium text-slate-700">Email</label>
+        <div className="space-y-1">
+          <label htmlFor="email" className="field-label">Email</label>
           <input id="email" type="email" autoComplete="email" value={form.email}
             onChange={(e) => setForm({ ...form, email: e.target.value })}
-            className={inputClass} aria-invalid={Boolean(errors.email)} />
-          {errors.email && <p className="mt-1 text-xs text-red-600">{errors.email}</p>}
+            className="field-control" aria-invalid={Boolean(errors.email)}
+            aria-describedby={errors.email ? 'login-email-error' : undefined} />
+          {errors.email && <p id="login-email-error" className="text-sm text-danger">{errors.email}</p>}
         </div>
-        <div>
-          <label htmlFor="password" className="text-sm font-medium text-slate-700">Password</label>
+        <div className="space-y-1">
+          <label htmlFor="password" className="field-label">Password</label>
           <div className="relative">
             <input id="password" type={showPassword ? 'text' : 'password'} autoComplete="current-password"
               value={form.password} onChange={(e) => setForm({ ...form, password: e.target.value })}
-              className={`${inputClass} pr-11`} aria-invalid={Boolean(errors.password)} />
+              className="field-control pr-12" aria-invalid={Boolean(errors.password)}
+              aria-describedby={errors.password ? 'login-password-error' : undefined} />
             <button type="button" onClick={() => setShowPassword(!showPassword)}
-              className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-2 text-slate-500"
+              className="button-quiet absolute right-1 top-1/2 size-10 -translate-y-1/2 p-0 text-muted"
               aria-label={showPassword ? 'Hide password' : 'Show password'}>
-              {showPassword ? <EyeOff size={18} /> : <Eye size={18} />}
+              {showPassword ? <EyeOff size={18} aria-hidden="true" /> : <Eye size={18} aria-hidden="true" />}
             </button>
           </div>
-          {errors.password && <p className="mt-1 text-xs text-red-600">{errors.password}</p>}
+          {errors.password && <p id="login-password-error" className="text-sm text-danger">{errors.password}</p>}
         </div>
-        <button type="submit" disabled={pending}
-          className="w-full rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-60">
+        <button type="submit" disabled={pending} className="button-primary w-full">
           {pending ? 'Signing in...' : 'Sign in'}
         </button>
       </form>
-      <p className="mt-6 text-center text-sm text-slate-600">
-        New to ExpenseIQ? <Link className="font-semibold text-indigo-700 hover:text-indigo-800" to="/register">Create an account</Link>
+      <p className="mt-7 border-t border-border pt-6 text-center text-sm text-muted">
+        New to ExpenseIQ? <Link className="font-semibold text-forest underline-offset-4 hover:underline" to="/register">Create an account</Link>
       </p>
     </AuthLayout>
   )

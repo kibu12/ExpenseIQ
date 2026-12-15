@@ -141,3 +141,9 @@ expanded regression/security coverage. See
 [docs/PHASE_5_SECURITY_AUDIT.md](docs/PHASE_5_SECURITY_AUDIT.md) and
 [docs/PHASE_5_TEST_REPORT.md](docs/PHASE_5_TEST_REPORT.md) for findings and
 executed verification results.
+
+Phase 6 refreshes the client with the warm Editorial Ledger design system while
+preserving the existing routes, API contracts, authentication, CRUD workflows,
+and integer-paise calculations. See
+[docs/PHASE_6_UI_REDESIGN.md](docs/PHASE_6_UI_REDESIGN.md) for the UI changes,
+responsive checks, and actual verification results.
