@@ -70,3 +70,30 @@ test('reports fractional utilisation above 100 percent', () => {
     percentage: 112.5,
   })
 })
+
+test('fails explicitly when allocations overflow, including later valid entries', () => {
+  const budgets = [
+    { category: 'Food', limitPaise: Number.MAX_SAFE_INTEGER },
+    { category: 'Travel', limitPaise: 1 },
+    { category: 'Travel', limitPaise: 1 },
+  ]
+
+  assert.throws(
+    () => calculateBudgetUtilisation([], budgets),
+    { name: 'RangeError', message: 'Budget totals exceed the safe integer range.' },
+  )
+})
+
+test('fails explicitly when actual spending overflows, including later valid entries', () => {
+  const budgets = [{ category: 'Food', limitPaise: Number.MAX_SAFE_INTEGER }]
+  const expenses = [
+    { type: 'expense', category: 'Food', amountPaise: Number.MAX_SAFE_INTEGER },
+    { type: 'expense', category: 'Food', amountPaise: 1 },
+    { type: 'expense', category: 'Food', amountPaise: 1 },
+  ]
+
+  assert.throws(
+    () => calculateBudgetUtilisation(expenses, budgets),
+    { name: 'RangeError', message: 'Budget totals exceed the safe integer range.' },
+  )
+})

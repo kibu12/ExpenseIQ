@@ -111,6 +111,17 @@ npm test --workspace=server
 Tests use an isolated ephemeral MongoDB instance and remove test documents between
 cases. They do not connect to the configured developer database.
 
+Run the Phase 4 browser integration workflow:
+
+```powershell
+npm run test:integration --workspace=server
+```
+
+This starts an isolated Express/Vite stack and dedicated MongoMemoryServer,
+drives the application in headless Chrome, Chromium, or Edge, and removes its
+temporary test data. Install a supported browser or set `EXPENSEIQ_TEST_BROWSER`
+to its executable path. The test never uses the configured developer database.
+
 Build and lint the client:
 
 ```powershell
@@ -120,6 +131,7 @@ npm run lint --workspace=client
 
 ## Implementation status
 
-Phase 3 provides the React application, account authentication experience,
-protected navigation, dashboard analytics, transaction management and monthly
-budget management on top of the Phase 2 MongoDB APIs.
+Phase 4 provides browser-verified authentication, transaction, budget, dashboard,
+and cross-user authorization workflows on the Phase 2 MongoDB APIs. See
+[docs/PHASE_4_INTEGRATION.md](docs/PHASE_4_INTEGRATION.md) for the architecture,
+verified scenarios, actual test results, and limitations.

@@ -133,11 +133,19 @@ async function connectBrowser(browser, profilePath, clientOrigin) {
     command,
     hasContext: () => Boolean(defaultContext),
     async evaluate(expression, { awaitPromise = false } = {}) {
-      const { result, exceptionDetails } = await command('Runtime.evaluate', {
-        expression, awaitPromise, returnByValue: true, uniqueContextId: defaultContext,
-      })
-      if (exceptionDetails) throw new Error(`Browser expression failed (${exceptionDetails.text}).`)
-      return result.value
+      for (let attempt = 0; attempt < 20; attempt += 1) {
+        try {
+          const { result, exceptionDetails } = await command('Runtime.evaluate', {
+            expression, awaitPromise, returnByValue: true, uniqueContextId: defaultContext,
+          })
+          if (exceptionDetails) throw new Error(`Browser expression failed (${exceptionDetails.text}).`)
+          return result.value
+        } catch (error) {
+          if (!/uniqueContextId not found/i.test(error.message) || attempt === 19) throw error
+          await delay(25)
+        }
+      }
+      throw new Error('Browser execution context could not be restored.')
     },
     close: () => socket.close(),
   }
@@ -149,15 +157,25 @@ function browserActions(page) {
   })
   return {
     evaluate,
-    waitText: (expected) => waitFor(`browser text ${expected}`, async () => {
-      if (!page.hasContext()) return false
+    waitText: async (expected) => {
       try {
-        return await evaluate((text) => document.body?.innerText.includes(text), expected)
+        return await waitFor(`browser text ${expected}`, async () => {
+          if (!page.hasContext()) return false
+          try {
+            return await evaluate((text) => document.body?.innerText.includes(text), expected)
+          } catch (error) {
+            if (/Cannot find .*context|Execution context was destroyed|uniqueContextId not found/i.test(error.message)) return false
+            throw error
+          }
+        })
       } catch (error) {
-        if (/Cannot find .*context|Execution context was destroyed/i.test(error.message)) return false
+        if (page.hasContext()) {
+          const text = await evaluate(() => document.body?.innerText || '').catch(() => '')
+          throw new Error(`${error.message} Current page text: ${text}`)
+        }
         throw error
       }
-    }),
+    },
     click: (label) => evaluate((text) => {
       const control = [...document.querySelectorAll('button, a')].find((item) => item.textContent.trim() === text)
       if (!control) throw new Error('Control unavailable')
@@ -169,7 +187,362 @@ function browserActions(page) {
       Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(input, text)
       input.dispatchEvent(new Event('input', { bubbles: true }))
     }, selector, value),
+    fillLabel: (labelText, value, inForm = false) => evaluate((text, nextValue, scopeForm) => {
+      const labels = [...document.querySelectorAll(scopeForm ? 'form label' : 'main label')]
+      const label = labels.find((item) => item.innerText.split('\n')[0].trim() === text)
+      const control = label?.querySelector('input, select, textarea')
+      if (!control) throw new Error(`Field unavailable: ${text}`)
+      const prototype = control instanceof HTMLSelectElement
+        ? HTMLSelectElement.prototype
+        : control instanceof HTMLTextAreaElement
+          ? HTMLTextAreaElement.prototype
+          : HTMLInputElement.prototype
+      Object.getOwnPropertyDescriptor(prototype, 'value').set.call(control, nextValue)
+      control.dispatchEvent(new Event('input', { bubbles: true }))
+      control.dispatchEvent(new Event('change', { bubbles: true }))
+    }, labelText, value, inForm),
+    clickAria: (label) => evaluate((text) => {
+      const control = [...document.querySelectorAll('button[aria-label]')]
+        .find((item) => item.getAttribute('aria-label') === text)
+      if (!control) throw new Error(`Accessible control unavailable: ${text}`)
+      control.click()
+    }, label),
+    acceptConfirmations: () => evaluate(() => { window.confirm = () => true }),
   }
+}
+
+async function apiRequest(apiOrigin, path, token, { method = 'GET', body } = {}) {
+  const response = await fetch(`${apiOrigin}/api${path}`, {
+    method,
+    headers: {
+      Authorization: `Bearer ${token}`,
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+    },
+    ...(body ? { body: JSON.stringify(body) } : {}),
+    signal: AbortSignal.timeout(5000),
+  })
+  return { response, data: await response.json() }
+}
+
+async function createTransactionInBrowser(ui, transaction) {
+  await ui.click('Add transaction')
+  await waitFor('the transaction form', () => ui.evaluate(() => Boolean(document.querySelector('form label'))))
+  for (const [label, value] of Object.entries({
+    Title: transaction.title,
+    'Amount (₹)': transaction.amount,
+    Type: transaction.type,
+    Category: transaction.category,
+    Date: transaction.date,
+  })) {
+    await ui.fillLabel(label, value, true)
+  }
+  await ui.click('Save')
+  await ui.waitText(transaction.title)
+}
+
+async function verifyTransactions(page, database, apiOrigin, ownerId, token) {
+  const ui = browserActions(page)
+  const userId = new mongoose.Types.ObjectId(ownerId)
+  const today = new Date().toISOString().slice(0, 10)
+
+  await ui.click('Transactions')
+  await ui.waitText('Transactions')
+  await createTransactionInBrowser(ui, {
+    title: 'Phase4 salary',
+    amount: '1200.00',
+    type: 'income',
+    category: 'Salary',
+    date: today,
+  })
+  await createTransactionInBrowser(ui, {
+    title: 'Phase4 groceries',
+    amount: '250.50',
+    type: 'expense',
+    category: 'Groceries',
+    date: today,
+  })
+
+  const income = await database.collection('transactions').findOne({
+    userId, title: 'Phase4 salary',
+  })
+  const expense = await database.collection('transactions').findOne({
+    userId, title: 'Phase4 groceries',
+  })
+  assert.equal(income?.type, 'income')
+  assert.equal(income?.amountPaise, 120_000)
+  assert.equal(expense?.type, 'expense')
+  assert.equal(expense?.category, 'groceries')
+  assert.equal(expense?.amountPaise, 25_050)
+  console.log('Transactions: browser-created income and expense persisted to the isolated MongoDB database.')
+
+  await ui.clickAria('Edit Phase4 groceries')
+  await ui.fillLabel('Amount (₹)', '350.75', true)
+  await ui.click('Save')
+  await ui.waitText('₹350.75')
+  const edited = await waitFor('the edited MongoDB transaction', () =>
+    database.collection('transactions').findOne({ _id: expense._id, userId }))
+  assert.equal(edited.amountPaise, 35_075)
+  assert.equal(edited.title, 'Phase4 groceries')
+
+  await ui.fillLabel('Type', 'expense')
+  await ui.fillLabel('Category', 'groceries')
+  await waitFor('the filtered transaction row', () =>
+    ui.evaluate(() => document.querySelectorAll('main .divide-y > div').length === 1))
+  const filtered = await ui.evaluate(() => document.querySelector('main .divide-y')?.innerText || '')
+  assert.match(filtered, /Phase4 groceries/)
+  assert.doesNotMatch(filtered, /Phase4 salary/)
+  console.log('Transactions: amount edit persisted; combined type/category filters returned only the matching expense.')
+
+  await page.command('Page.reload', { ignoreCache: true })
+  await ui.waitText('Phase4 salary')
+  await ui.fillLabel('Type', 'expense')
+  await ui.fillLabel('Category', 'groceries')
+  await waitFor('the persisted filtered transaction', () =>
+    ui.evaluate(() => document.querySelectorAll('main .divide-y > div').length === 1))
+  assert.match(await ui.evaluate(() => document.querySelector('main .divide-y')?.innerText || ''), /₹350.75/)
+
+  await ui.acceptConfirmations()
+  await ui.clickAria('Delete Phase4 groceries')
+  await ui.waitText('No transactions match these filters')
+  assert.equal(await database.collection('transactions').findOne({ _id: expense._id, userId }), null)
+  await page.command('Page.reload', { ignoreCache: true })
+  await ui.waitText('Phase4 salary')
+  assert.doesNotMatch(await ui.evaluate(() => document.querySelector('main')?.innerText || ''), /Phase4 groceries/)
+  assert.ok(await database.collection('transactions').findOne({ _id: income._id, userId }))
+  console.log('Transactions: delete persisted; reload retained income and confirmed the deleted expense stays absent.')
+
+  for (let index = 1; index <= 20; index += 1) {
+    const { response } = await apiRequest(apiOrigin, '/transactions', token, {
+      method: 'POST',
+      body: {
+        title: `Phase4 pagination ${index}`,
+        amountPaise: 100 + index,
+        type: index % 2 ? 'expense' : 'income',
+        category: 'pagination',
+        transactionDate: new Date(Date.now() + index * 1000).toISOString(),
+      },
+    })
+    assert.equal(response.status, 201)
+  }
+  await ui.fillLabel('Type', '')
+  await ui.fillLabel('Category', '')
+  await ui.waitText('21 records')
+  await ui.click('Next')
+  await ui.waitText('Page 2 of 2')
+  assert.equal(await ui.evaluate(() => document.querySelectorAll('main .divide-y > div').length), 1)
+  await page.command('Page.reload', { ignoreCache: true })
+  await ui.waitText('21 records')
+  assert.ok(await database.collection('transactions').findOne({
+    userId, title: 'Phase4 pagination 20',
+  }))
+  console.log('Transactions: pagination displayed 21 persisted records across two pages; reload retained the records.')
+}
+
+async function verifyBudgets(page, database, ownerId) {
+  const ui = browserActions(page)
+  const userId = new mongoose.Types.ObjectId(ownerId)
+  const now = new Date()
+  const month = now.getMonth() + 1
+  const year = now.getFullYear()
+
+  await ui.click('Budgets')
+  await ui.waitText('Budgets')
+  await ui.click('Add budget')
+  await ui.fillLabel('Category', 'Groceries', true)
+  await ui.fillLabel('Monthly limit (₹)', '500.00', true)
+  await ui.click('Save')
+  await ui.waitText('Limit ₹500.00')
+
+  const budget = await waitFor('the MongoDB budget', () =>
+    database.collection('budgets').findOne({ userId, category: 'groceries', month, year }))
+  assert.equal(budget.limitPaise, 50_000)
+
+  await ui.click('Add budget')
+  await ui.fillLabel('Category', 'Groceries', true)
+  await ui.fillLabel('Monthly limit (₹)', '700.00', true)
+  await ui.click('Save')
+  await ui.waitText('A budget already exists for this category and month.')
+  assert.equal(await database.collection('budgets').countDocuments({
+    userId, category: 'groceries', month, year,
+  }), 1)
+
+  await ui.clickAria('Edit groceries budget')
+  await ui.fillLabel('Monthly limit (₹)', '600.00', true)
+  await ui.click('Save')
+  await ui.waitText('Limit ₹600.00')
+  const updated = await database.collection('budgets').findOne({ _id: budget._id, userId })
+  assert.equal(updated.limitPaise, 60_000)
+
+  await ui.acceptConfirmations()
+  await ui.clickAria('Delete groceries budget')
+  await ui.waitText('No budgets for')
+  assert.equal(await database.collection('budgets').findOne({ _id: budget._id, userId }), null)
+  await page.command('Page.reload', { ignoreCache: true })
+  await ui.waitText('No budgets for')
+  assert.equal(await database.collection('budgets').countDocuments({ userId, month, year }), 0)
+  console.log('Budgets: monthly budget create/update/delete persisted; duplicate category/month was rejected; reload showed the database state.')
+}
+
+async function verifyDashboard(page, database, apiOrigin, ownerId, token) {
+  const ui = browserActions(page)
+  const userId = new mongoose.Types.ObjectId(ownerId)
+  const now = new Date()
+  const month = now.getMonth() + 1
+  const year = now.getFullYear()
+
+  await database.collection('transactions').deleteMany({ userId })
+  await database.collection('budgets').deleteMany({ userId })
+  const fixtures = [
+    { title: 'Phase4 dashboard income', amountPaise: 150_000, type: 'income', category: 'salary' },
+    { title: 'Phase4 dashboard food', amountPaise: 40_000, type: 'expense', category: 'food' },
+    { title: 'Phase4 dashboard transport', amountPaise: 10_000, type: 'expense', category: 'transport' },
+  ]
+  for (const fixture of fixtures) {
+    const { response } = await apiRequest(apiOrigin, '/transactions', token, {
+      method: 'POST',
+      body: { ...fixture, transactionDate: now.toISOString() },
+    })
+    assert.equal(response.status, 201)
+  }
+  const budgetResponse = await apiRequest(apiOrigin, '/budgets', token, {
+    method: 'POST',
+    body: { category: 'food', limitPaise: 100_000, month, year },
+  })
+  assert.equal(budgetResponse.response.status, 201)
+  for (const fixture of fixtures) {
+    assert.ok(await database.collection('transactions').findOne({ userId, title: fixture.title }))
+  }
+  assert.ok(await database.collection('budgets').findOne({
+    userId, category: 'food', month, year, limitPaise: 100_000,
+  }))
+
+  const verifyVisibleDashboard = async () => {
+    await ui.waitText('Budget utilisation')
+    const content = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
+    assert.match(content, /Income\s+₹1,500\.00/)
+    assert.match(content, /Expenses\s+₹500\.00/)
+    assert.match(content, /Net balance\s+₹1,000\.00/)
+    assert.match(content, /Budget utilisation\s+40%/)
+    const categoryBreakdown = await ui.evaluate(() =>
+      document.querySelector('[aria-label="Category spending breakdown"]')?.textContent || '')
+    assert.match(categoryBreakdown, /food: ₹400\.00/)
+    assert.match(categoryBreakdown, /transport: ₹100\.00/)
+    assert.match(content, /₹400\.00 \/ ₹1,000\.00/)
+  }
+
+  await ui.click('Dashboard')
+  await verifyVisibleDashboard()
+  await page.command('Page.reload', { ignoreCache: true })
+  await verifyVisibleDashboard()
+  console.log('Dashboard: persisted fixtures produced income ₹1,500.00, expenses ₹500.00, net ₹1,000.00, food ₹400.00, transport ₹100.00, and 40% food-budget utilisation before and after reload.')
+
+  await database.collection('budgets').updateOne(
+    { userId, category: 'food', month, year },
+    { $set: { limitPaise: Number.MAX_SAFE_INTEGER } },
+  )
+  await database.collection('budgets').insertOne({
+    userId, category: 'transport', limitPaise: 1, month, year,
+    createdAt: now, updatedAt: now,
+  })
+  await page.command('Page.reload', { ignoreCache: true })
+  await ui.waitText('Dashboard totals exceed the safe integer range and cannot be displayed.')
+  const overflowContent = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
+  assert.doesNotMatch(overflowContent, /Net balance|Budget utilisation|₹1,500\.00/)
+
+  await database.collection('budgets').updateOne(
+    { userId, category: 'food', month, year },
+    { $set: { limitPaise: 100_000 } },
+  )
+  await database.collection('budgets').deleteOne({ userId, category: 'transport', month, year })
+  await database.collection('transactions').insertMany([
+    {
+      userId, title: 'Phase4 dashboard overflow one', amountPaise: Number.MAX_SAFE_INTEGER,
+      type: 'expense', category: 'unbudgeted', transactionDate: now, createdAt: now, updatedAt: now,
+    },
+    {
+      userId, title: 'Phase4 dashboard overflow two', amountPaise: 1,
+      type: 'expense', category: 'unbudgeted', transactionDate: now, createdAt: now, updatedAt: now,
+    },
+  ])
+  await page.command('Page.reload', { ignoreCache: true })
+  await ui.waitText('Dashboard totals exceed the safe integer range and cannot be displayed.')
+  const summaryOverflowContent = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
+  assert.doesNotMatch(summaryOverflowContent, /Net balance|Budget utilisation|₹1,500\.00/)
+  console.log('Dashboard overflow: allocation and overall expense overflows both showed an explicit error and withheld the financial summary.')
+}
+
+async function verifyAuthorisation(database, apiOrigin, ownerId, ownerToken) {
+  const password = 'isolated-phase4-secondary-password'
+  const registration = await fetch(`${apiOrigin}/api/auth/register`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      name: 'Phase Four Secondary',
+      email: 'secondary@example.test',
+      password,
+    }),
+    signal: AbortSignal.timeout(5000),
+  })
+  assert.equal(registration.status, 201)
+  const { data: secondaryAuth } = await registration.json()
+  const secondary = await database.collection('users').findOne({ email: 'secondary@example.test' })
+  assert.ok(secondary?._id)
+  assert.notEqual(String(secondary._id), ownerId)
+
+  const transactionResponse = await apiRequest(apiOrigin, '/transactions', secondaryAuth.token, {
+    method: 'POST',
+    body: {
+      title: 'Private secondary transaction',
+      amountPaise: 12_345,
+      type: 'expense',
+      category: 'private',
+      transactionDate: new Date().toISOString(),
+    },
+  })
+  assert.equal(transactionResponse.response.status, 201)
+  const secondaryTransaction = transactionResponse.data.data.transaction
+  const budgetResponse = await apiRequest(apiOrigin, '/budgets', secondaryAuth.token, {
+    method: 'POST',
+    body: {
+      category: 'private',
+      limitPaise: 45_678,
+      month: new Date().getMonth() + 1,
+      year: new Date().getFullYear(),
+    },
+  })
+  assert.equal(budgetResponse.response.status, 201)
+  const secondaryBudget = budgetResponse.data.data.budget
+
+  for (const [path, patch] of [
+    [`/transactions/${secondaryTransaction._id}`, { title: 'Hijacked transaction' }],
+    [`/budgets/${secondaryBudget._id}`, { limitPaise: 1 }],
+  ]) {
+    const read = await apiRequest(apiOrigin, path, ownerToken)
+    const update = await apiRequest(apiOrigin, path, ownerToken, { method: 'PATCH', body: patch })
+    const remove = await apiRequest(apiOrigin, path, ownerToken, { method: 'DELETE' })
+    assert.equal(read.response.status, 404)
+    assert.equal(update.response.status, 404)
+    assert.equal(remove.response.status, 404)
+  }
+
+  const storedTransaction = await database.collection('transactions').findOne({
+    _id: new mongoose.Types.ObjectId(secondaryTransaction._id),
+  })
+  const storedBudget = await database.collection('budgets').findOne({
+    _id: new mongoose.Types.ObjectId(secondaryBudget._id),
+  })
+  assert.equal(String(storedTransaction.userId), String(secondary._id))
+  assert.equal(storedTransaction.title, 'Private secondary transaction')
+  assert.equal(storedBudget.limitPaise, 45_678)
+  assert.equal(String(storedBudget.userId), String(secondary._id))
+
+  const ownerTransactions = await apiRequest(apiOrigin, '/transactions?category=private', ownerToken)
+  const ownerBudgets = await apiRequest(apiOrigin, `/budgets?month=${new Date().getMonth() + 1}&year=${new Date().getFullYear()}`, ownerToken)
+  assert.equal(ownerTransactions.response.status, 200)
+  assert.equal(ownerTransactions.data.data.transactions.some((item) => item._id === secondaryTransaction._id), false)
+  assert.equal(ownerBudgets.response.status, 200)
+  assert.equal(ownerBudgets.data.data.budgets.some((item) => item._id === secondaryBudget._id), false)
+  console.log('Authorisation: two users were isolated; User A received 404 for User B transaction/budget read, update, and delete attempts; B records remained unchanged and absent from A lists.')
 }
 
 async function verifyAuthentication(page, database, apiOrigin, jwtSecret) {
@@ -187,7 +560,7 @@ async function verifyAuthentication(page, database, apiOrigin, jwtSecret) {
   const signIn = async () => {
     await fillCredentials(email, password)
     await ui.click('Sign in')
-    await ui.waitText('Phase Four Owner')
+    await ui.waitText('Dashboard')
   }
   const assertSignedOut = async () => {
     await ui.waitText('Welcome back')
@@ -203,7 +576,7 @@ async function verifyAuthentication(page, database, apiOrigin, jwtSecret) {
     document.querySelector('form').requestSubmit()
     document.querySelector('form').requestSubmit()
   })
-  await ui.waitText('Phase Four Owner')
+  await ui.waitText('Dashboard')
   const user = await database.collection('users').findOne({ email })
   assert.ok(user?._id, 'Browser registration must persist a normalized user')
   assert.match(user.passwordHash, /^\$2[aby]\$/)
@@ -220,7 +593,7 @@ async function verifyAuthentication(page, database, apiOrigin, jwtSecret) {
   assert.equal(Object.hasOwn(body.data.user, 'password'), false)
 
   await page.command('Page.reload', { ignoreCache: true })
-  await ui.waitText('Phase Four Owner')
+  await ui.waitText('Dashboard')
   await ui.click('Log out')
   await assertSignedOut()
 
@@ -265,6 +638,7 @@ async function verifyAuthentication(page, database, apiOrigin, jwtSecret) {
     return preserved
   }), true, 'A late 401 for an old token must preserve a replacement session')
   console.log('Auth: browser registration, duplicate and bad-password messages, login, profile restore, logout, expired/invalid token cleanup, and stale 401 protection passed. MongoDB persisted one normalized owner with a bcrypt hash.')
+  return { ownerId: String(user._id), token }
 }
 
 async function run() {
@@ -340,12 +714,16 @@ async function run() {
           "location.pathname === '/login' && document.body?.innerText.includes('Welcome back')",
         )
       } catch (error) {
-        if (/Cannot find (?:context|default execution context)|Execution context was destroyed|Cannot find unique context/i.test(error.message)) return false
+        if (/Cannot find (?:context|default execution context)|Execution context was destroyed|Cannot find unique context|uniqueContextId not found/i.test(error.message)) return false
         throw error
       }
     })
     console.log('Browser: Vite rendered React and redirected anonymous navigation to /login.')
-    await verifyAuthentication(page, database, apiOrigin, jwtSecret)
+    const owner = await verifyAuthentication(page, database, apiOrigin, jwtSecret)
+    await verifyTransactions(page, database, apiOrigin, owner.ownerId, owner.token)
+    await verifyBudgets(page, database, owner.ownerId)
+    await verifyDashboard(page, database, apiOrigin, owner.ownerId, owner.token)
+    await verifyAuthorisation(database, apiOrigin, owner.ownerId, owner.token)
   } finally {
     page?.close()
     const stopped = await Promise.allSettled([

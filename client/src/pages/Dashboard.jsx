@@ -9,6 +9,16 @@ import { formatCurrency } from '../utils/money'
 import { formatDate, toLocalMonthBounds } from '../utils/date'
 import { calculateBudgetUtilisation } from '../utils/budget'
 
+function sumTransactionAmounts(items) {
+  return items.reduce((sum, item) => {
+    const next = sum + item.amountPaise
+    if (!Number.isSafeInteger(next)) {
+      throw new RangeError('Dashboard totals exceed the safe integer range.')
+    }
+    return next
+  }, 0)
+}
+
 export default function Dashboard() {
   const navigate = useNavigate()
   const now = new Date()
@@ -54,9 +64,16 @@ export default function Dashboard() {
 
   const expenses = transactions.filter((item) => item.type === 'expense')
   const income = transactions.filter((item) => item.type === 'income')
-  const totalIncome = income.reduce((sum, item) => sum + item.amountPaise, 0)
-  const totalExpenses = expenses.reduce((sum, item) => sum + item.amountPaise, 0)
-  const budgetUtilisation = calculateBudgetUtilisation(expenses, budgets)
+  let budgetUtilisation, totalIncome, totalExpenses
+  try {
+    budgetUtilisation = calculateBudgetUtilisation(expenses, budgets)
+    totalIncome = sumTransactionAmounts(income)
+    totalExpenses = sumTransactionAmounts(expenses)
+  } catch (calculationError) {
+    if (!(calculationError instanceof RangeError)) throw calculationError
+    return <Alert>Dashboard totals exceed the safe integer range and cannot be displayed.</Alert>
+  }
+
   const budgetUsagePercentage = budgets.length
     ? `${Math.round(budgetUtilisation.percentage)}%`
     : 'No budget'
@@ -136,6 +153,11 @@ export default function Dashboard() {
                   <Tooltip formatter={(value) => formatCurrency(value)} />
                 </PieChart>
               </ResponsiveContainer>
+              <p className="sr-only" aria-label="Category spending breakdown">
+                {categoryData.map(({ name, value }) => (
+                  <span key={name}>{name}: {formatCurrency(value)}. </span>
+                ))}
+              </p>
             </div>
           ) : <EmptyChart />}
         </div>
