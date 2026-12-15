@@ -6,6 +6,7 @@ import { Alert, Loading } from '../components/Feedback'
 import Modal from '../components/Modal'
 import { formatCurrency, rupeesToPaise } from '../utils/money'
 import { toLocalMonthBounds } from '../utils/date'
+import { addSafePaise } from '../utils/budget'
 
 export default function Budgets() {
   const now = new Date()
@@ -124,6 +125,20 @@ export default function Budgets() {
 
   const monthName = new Intl.DateTimeFormat('en-IN', { month: 'long' }).format(new Date(year, month - 1, 1))
   const inputClass = 'mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100'
+  let calculatedBudgets = []
+  let calculationError = ''
+  try {
+    calculatedBudgets = budgets.map((budget) => {
+      const actual = transactions
+        .filter((item) => item.category === budget.category)
+        .reduce((sum, item) => addSafePaise(sum, item.amountPaise), 0)
+      return { ...budget, actual }
+    })
+  } catch (error) {
+    if (!(error instanceof RangeError)) throw error
+    calculationError = 'Budget totals exceed the safe integer range and cannot be displayed.'
+  }
+
   return (
     <div>
       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
@@ -150,12 +165,12 @@ export default function Budgets() {
       </div>
 
       {error && <div className="mt-5"><Alert>{error}</Alert></div>}
-      {loading ? <Loading /> : (
+      {loading ? <Loading /> : calculationError ? (
+        <div className="mt-5"><Alert>{calculationError}</Alert></div>
+      ) : (
         <div className="mt-5 grid gap-4 md:grid-cols-2">
-          {budgets.map((budget) => {
-            const actual = transactions
-              .filter((item) => item.category === budget.category)
-              .reduce((sum, item) => sum + item.amountPaise, 0)
+          {calculatedBudgets.map((budget) => {
+            const { actual } = budget
             const remaining = budget.limitPaise - actual
             const progress = Math.min(100, (actual / budget.limitPaise) * 100)
             return (

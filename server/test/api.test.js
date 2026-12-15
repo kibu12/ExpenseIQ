@@ -1,6 +1,7 @@
 import 'dotenv/config'
 import assert from 'node:assert/strict'
 import bcrypt from 'bcryptjs'
+import express from 'express'
 import { randomBytes } from 'node:crypto'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
@@ -11,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { MongoMemoryServer } from 'mongodb-memory-server'
 import request from 'supertest'
+import { createAuthRateLimiters } from '../src/middleware/auth-rate-limit.middleware.js'
 
 process.env.JWT_SECRET = randomBytes(64).toString('hex')
 process.env.JWT_EXPIRES_IN = '1h'
@@ -141,6 +143,40 @@ test('server connects to MongoDB before listening and serves health', async () =
   }
 })
 
+test('server fails closed when MongoDB is unavailable', async () => {
+  const port = await getAvailablePort()
+  const serverDirectory = fileURLToPath(new URL('..', import.meta.url))
+  const uri = 'mongodb://127.0.0.1:1/expenseiq_unavailable_test'
+  const child = spawn(process.execPath, ['src/server.js'], {
+    cwd: serverDirectory,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      NODE_ENV: 'test',
+      MONGODB_URI: uri,
+      JWT_SECRET: process.env.JWT_SECRET,
+      JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN,
+      CLIENT_URL: process.env.CLIENT_URL,
+    },
+    stdio: ['ignore', 'pipe', 'pipe'],
+  })
+  const output = []
+  child.stdout.on('data', (chunk) => output.push(chunk.toString()))
+  child.stderr.on('data', (chunk) => output.push(chunk.toString()))
+  const exited = once(child, 'exit')
+  const result = await Promise.race([exited, delay(15_000).then(() => null)])
+
+  if (result === null) {
+    child.kill('SIGKILL')
+    await exited
+    assert.fail('Server did not exit after MongoDB connection failure.')
+  }
+
+  assert.equal(result[0], 1)
+  assert.match(output.join(''), /MongoDB connection or index initialization failed/)
+  assert.equal(output.join('').includes(uri), false)
+})
+
 test('server rejects an unsafe JWT secret before accepting requests', async () => {
   const port = await getAvailablePort()
   const serverDirectory = fileURLToPath(new URL('..', import.meta.url))
@@ -258,6 +294,39 @@ test('login returns a token and invalid credentials use a generic response', asy
   assert.ok(valid.body.data.token)
   assert.equal(invalid.status, 401)
   assert.equal(invalid.body.error.message, unknown.body.error.message)
+})
+
+test('authentication rate limits account/source attempts with a retry response', async () => {
+  const accountApp = express()
+  accountApp.use(express.json())
+  accountApp.post(
+    '/auth',
+    createAuthRateLimiters({ ipLimit: 100, accountLimit: 2, windowMs: 60_000 }),
+    (_req, res) => res.status(401).json({ success: false }),
+  )
+
+  const attempt = (email) => request(accountApp).post('/auth').send({ email })
+  assert.equal((await attempt('OWNER@example.test')).status, 401)
+  assert.equal((await attempt('owner@example.test')).status, 401)
+  const accountBlocked = await attempt('owner@example.test')
+  assert.equal(accountBlocked.status, 429)
+  assert.equal(accountBlocked.body.error.code, 'RATE_LIMITED')
+  assert.ok(Number(accountBlocked.headers['retry-after']) > 0)
+
+  const ipApp = express()
+  ipApp.use(express.json())
+  ipApp.post(
+    '/auth',
+    createAuthRateLimiters({ ipLimit: 2, accountLimit: 100, windowMs: 60_000 }),
+    (_req, res) => res.status(401).json({ success: false }),
+  )
+  const ipAttempt = (email) => request(ipApp).post('/auth').send({ email })
+  assert.equal((await ipAttempt('first@example.test')).status, 401)
+  assert.equal((await ipAttempt('second@example.test')).status, 401)
+  const ipBlocked = await ipAttempt('third@example.test')
+  assert.equal(ipBlocked.status, 429)
+  assert.equal(ipBlocked.body.error.code, 'RATE_LIMITED')
+  assert.ok(Number(ipBlocked.headers['retry-after']) > 0)
 })
 
 test('profile requires a valid unexpired token and returns the safe user', async () => {
@@ -410,6 +479,46 @@ test('transaction CRUD, filters, pagination, validation, and ownership are enfor
   )
 })
 
+test('transaction API rejects malformed fields, queries, and unsafe amounts', async () => {
+  const owner = await createAuthenticatedUser('transaction-validation@example.test')
+  const valid = {
+    title: 'Boundary amount',
+    amountPaise: 1,
+    type: 'expense',
+    category: 'food',
+    transactionDate: '2026-03-10T12:00:00.000Z',
+  }
+  const create = (overrides = {}) =>
+    request(app)
+      .post('/api/transactions')
+      .set(auth(owner.token))
+      .send({ ...valid, ...overrides })
+
+  for (const amountPaise of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal((await create({ amountPaise })).status, 400)
+  }
+  assert.equal((await create({ type: 'transfer' })).status, 400)
+  assert.equal((await create({ transactionDate: 'not-a-date' })).status, 400)
+  assert.equal((await create({ title: '' })).status, 400)
+  assert.equal((await create({ $where: 'this.type === "income"' })).status, 400)
+  assert.equal(
+    (await request(app)
+      .get('/api/transactions?type%5B%24ne%5D=expense')
+      .set(auth(owner.token))).status,
+    400,
+  )
+  assert.equal(
+    (await request(app)
+      .get('/api/transactions?page=not-a-number')
+      .set(auth(owner.token))).status,
+    400,
+  )
+
+  const boundary = await create({ amountPaise: Number.MAX_SAFE_INTEGER })
+  assert.equal(boundary.status, 201)
+  assert.equal(boundary.body.data.transaction.amountPaise, Number.MAX_SAFE_INTEGER)
+})
+
 test('budgets support owned CRUD, normalized uniqueness, and validation', async () => {
   const owner = await createAuthenticatedUser('budget-owner@example.test')
   const other = await createAuthenticatedUser('budget-other@example.test')
@@ -428,6 +537,11 @@ test('budgets support owned CRUD, normalized uniqueness, and validation', async 
 
   const duplicate = await create({ category: ' FOOD ' })
   assert.equal(duplicate.status, 409)
+  for (const limitPaise of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
+    assert.equal((await create({ category: 'Transport', limitPaise })).status, 400)
+  }
+  assert.equal((await create({ category: '' })).status, 400)
+  assert.equal((await create({ year: 2101 })).status, 400)
 
   const listed = await request(app)
     .get('/api/budgets?month=3&year=2026')

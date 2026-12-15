@@ -135,3 +135,9 @@ Phase 4 provides browser-verified authentication, transaction, budget, dashboard
 and cross-user authorization workflows on the Phase 2 MongoDB APIs. See
 [docs/PHASE_4_INTEGRATION.md](docs/PHASE_4_INTEGRATION.md) for the architecture,
 verified scenarios, actual test results, and limitations.
+
+Phase 5 adds authentication throttling, checked financial aggregation, and
+expanded regression/security coverage. See
+[docs/PHASE_5_SECURITY_AUDIT.md](docs/PHASE_5_SECURITY_AUDIT.md) and
+[docs/PHASE_5_TEST_REPORT.md](docs/PHASE_5_TEST_REPORT.md) for findings and
+executed verification results.

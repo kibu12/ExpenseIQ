@@ -138,7 +138,10 @@ async function connectBrowser(browser, profilePath, clientOrigin) {
           const { result, exceptionDetails } = await command('Runtime.evaluate', {
             expression, awaitPromise, returnByValue: true, uniqueContextId: defaultContext,
           })
-          if (exceptionDetails) throw new Error(`Browser expression failed (${exceptionDetails.text}).`)
+          if (exceptionDetails) {
+            const detail = exceptionDetails.exception?.description || exceptionDetails.text
+            throw new Error(`Browser expression failed (${detail}).`)
+          }
           return result.value
         } catch (error) {
           if (!/uniqueContextId not found/i.test(error.message) || attempt === 19) throw error
@@ -176,11 +179,21 @@ function browserActions(page) {
         throw error
       }
     },
-    click: (label) => evaluate((text) => {
-      const control = [...document.querySelectorAll('button, a')].find((item) => item.textContent.trim() === text)
-      if (!control) throw new Error('Control unavailable')
-      control.click()
-    }, label),
+    click: async (label) => waitFor(`browser control ${label}`, async () => {
+      if (!page.hasContext()) return false
+      try {
+        return await evaluate((text) => {
+          const control = [...document.querySelectorAll('button, a')]
+            .find((item) => item.textContent.trim() === text)
+          if (!control) return false
+          control.click()
+          return true
+        }, label)
+      } catch (error) {
+        if (/Cannot find .*context|Execution context was destroyed|uniqueContextId not found/i.test(error.message)) return false
+        throw error
+      }
+    }),
     fill: (selector, value) => evaluate((inputSelector, text) => {
       const input = document.querySelector(inputSelector)
       if (!input) throw new Error('Input unavailable')
@@ -201,12 +214,21 @@ function browserActions(page) {
       control.dispatchEvent(new Event('input', { bubbles: true }))
       control.dispatchEvent(new Event('change', { bubbles: true }))
     }, labelText, value, inForm),
-    clickAria: (label) => evaluate((text) => {
-      const control = [...document.querySelectorAll('button[aria-label]')]
-        .find((item) => item.getAttribute('aria-label') === text)
-      if (!control) throw new Error(`Accessible control unavailable: ${text}`)
-      control.click()
-    }, label),
+    clickAria: async (label) => waitFor(`accessible browser control ${label}`, async () => {
+      if (!page.hasContext()) return false
+      try {
+        return await evaluate((text) => {
+          const control = [...document.querySelectorAll('button[aria-label]')]
+            .find((item) => item.getAttribute('aria-label') === text)
+          if (!control) return false
+          control.click()
+          return true
+        }, label)
+      } catch (error) {
+        if (/Cannot find .*context|Execution context was destroyed|uniqueContextId not found/i.test(error.message)) return false
+        throw error
+      }
+    }),
     acceptConfirmations: () => evaluate(() => { window.confirm = () => true }),
   }
 }
@@ -224,9 +246,16 @@ async function apiRequest(apiOrigin, path, token, { method = 'GET', body } = {})
   return { response, data: await response.json() }
 }
 
-async function createTransactionInBrowser(ui, transaction) {
+async function createTransactionInBrowser(ui, transaction, { checkValidation = false, doubleSubmit = false } = {}) {
   await ui.click('Add transaction')
   await waitFor('the transaction form', () => ui.evaluate(() => Boolean(document.querySelector('form label'))))
+  if (checkValidation) {
+    await ui.click('Save')
+    await ui.waitText('Enter a transaction title.')
+    await ui.fillLabel('Title', transaction.title, true)
+    await ui.click('Save')
+    await ui.waitText('Enter a positive amount with at most two decimal places.')
+  }
   for (const [label, value] of Object.entries({
     Title: transaction.title,
     'Amount (₹)': transaction.amount,
@@ -236,7 +265,14 @@ async function createTransactionInBrowser(ui, transaction) {
   })) {
     await ui.fillLabel(label, value, true)
   }
-  await ui.click('Save')
+  if (doubleSubmit) {
+    await ui.evaluate(() => {
+      document.querySelector('form').requestSubmit()
+      document.querySelector('form').requestSubmit()
+    })
+  } else {
+    await ui.click('Save')
+  }
   await ui.waitText(transaction.title)
 }
 
@@ -253,7 +289,7 @@ async function verifyTransactions(page, database, apiOrigin, ownerId, token) {
     type: 'income',
     category: 'Salary',
     date: today,
-  })
+  }, { checkValidation: true, doubleSubmit: true })
   await createTransactionInBrowser(ui, {
     title: 'Phase4 groceries',
     amount: '250.50',
@@ -270,6 +306,9 @@ async function verifyTransactions(page, database, apiOrigin, ownerId, token) {
   })
   assert.equal(income?.type, 'income')
   assert.equal(income?.amountPaise, 120_000)
+  assert.equal(await database.collection('transactions').countDocuments({
+    userId, title: 'Phase4 salary',
+  }), 1, 'Rapid duplicate form submissions must create only one transaction')
   assert.equal(expense?.type, 'expense')
   assert.equal(expense?.category, 'groceries')
   assert.equal(expense?.amountPaise, 25_050)
@@ -348,6 +387,8 @@ async function verifyBudgets(page, database, ownerId) {
   await ui.click('Budgets')
   await ui.waitText('Budgets')
   await ui.click('Add budget')
+  await ui.click('Save')
+  await ui.waitText('Enter a category.')
   await ui.fillLabel('Category', 'Groceries', true)
   await ui.fillLabel('Monthly limit (₹)', '500.00', true)
   await ui.click('Save')
@@ -373,6 +414,25 @@ async function verifyBudgets(page, database, ownerId) {
   const updated = await database.collection('budgets').findOne({ _id: budget._id, userId })
   assert.equal(updated.limitPaise, 60_000)
 
+  const overflowExpenseIds = ['Phase5 budget overflow one', 'Phase5 budget overflow two']
+  await database.collection('transactions').insertMany([
+    {
+      userId, title: overflowExpenseIds[0], amountPaise: Number.MAX_SAFE_INTEGER,
+      type: 'expense', category: 'groceries', transactionDate: now, createdAt: now, updatedAt: now,
+    },
+    {
+      userId, title: overflowExpenseIds[1], amountPaise: 1,
+      type: 'expense', category: 'groceries', transactionDate: now, createdAt: now, updatedAt: now,
+    },
+  ])
+  await page.command('Page.reload', { ignoreCache: true })
+  await ui.waitText('Budget totals exceed the safe integer range and cannot be displayed.')
+  const overflowText = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
+  assert.doesNotMatch(overflowText, /Actual\s+₹0\.00/)
+  await database.collection('transactions').deleteMany({ userId, title: { $in: overflowExpenseIds } })
+  await page.command('Page.reload', { ignoreCache: true })
+  await ui.waitText('Limit ₹600.00')
+
   await ui.acceptConfirmations()
   await ui.clickAria('Delete groceries budget')
   await ui.waitText('No budgets for')
@@ -396,6 +456,7 @@ async function verifyDashboard(page, database, apiOrigin, ownerId, token) {
     { title: 'Phase4 dashboard income', amountPaise: 150_000, type: 'income', category: 'salary' },
     { title: 'Phase4 dashboard food', amountPaise: 40_000, type: 'expense', category: 'food' },
     { title: 'Phase4 dashboard transport', amountPaise: 10_000, type: 'expense', category: 'transport' },
+    { title: 'Phase4 dashboard reserved category', amountPaise: 1, type: 'expense', category: 'constructor' },
   ]
   for (const fixture of fixtures) {
     const { response } = await apiRequest(apiOrigin, '/transactions', token, {
@@ -420,13 +481,14 @@ async function verifyDashboard(page, database, apiOrigin, ownerId, token) {
     await ui.waitText('Budget utilisation')
     const content = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
     assert.match(content, /Income\s+₹1,500\.00/)
-    assert.match(content, /Expenses\s+₹500\.00/)
-    assert.match(content, /Net balance\s+₹1,000\.00/)
+    assert.match(content, /Expenses\s+₹500\.01/)
+    assert.match(content, /Net balance\s+₹999\.99/)
     assert.match(content, /Budget utilisation\s+40%/)
     const categoryBreakdown = await ui.evaluate(() =>
       document.querySelector('[aria-label="Category spending breakdown"]')?.textContent || '')
     assert.match(categoryBreakdown, /food: ₹400\.00/)
     assert.match(categoryBreakdown, /transport: ₹100\.00/)
+    assert.match(categoryBreakdown, /constructor: ₹0\.01/)
     assert.match(content, /₹400\.00 \/ ₹1,000\.00/)
   }
 
@@ -434,7 +496,7 @@ async function verifyDashboard(page, database, apiOrigin, ownerId, token) {
   await verifyVisibleDashboard()
   await page.command('Page.reload', { ignoreCache: true })
   await verifyVisibleDashboard()
-  console.log('Dashboard: persisted fixtures produced income ₹1,500.00, expenses ₹500.00, net ₹1,000.00, food ₹400.00, transport ₹100.00, and 40% food-budget utilisation before and after reload.')
+  console.log('Dashboard: persisted fixtures produced income ₹1,500.00, expenses ₹500.01, net ₹999.99, food ₹400.00, transport ₹100.00, constructor ₹0.01, and 40% food-budget utilisation before and after reload.')
 
   await database.collection('budgets').updateOne(
     { userId, category: 'food', month, year },
@@ -468,7 +530,25 @@ async function verifyDashboard(page, database, apiOrigin, ownerId, token) {
   await ui.waitText('Dashboard totals exceed the safe integer range and cannot be displayed.')
   const summaryOverflowContent = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
   assert.doesNotMatch(summaryOverflowContent, /Net balance|Budget utilisation|₹1,500\.00/)
-  console.log('Dashboard overflow: allocation and overall expense overflows both showed an explicit error and withheld the financial summary.')
+
+  await ui.click('Transactions')
+  await ui.waitText('Transactions')
+  await ui.evaluate(async () => {
+    const { api } = await import('/src/api/client.js')
+    window.__expenseIqOriginalAdapter = api.defaults.adapter
+    api.defaults.adapter = (config) =>
+      Promise.reject(Object.assign(new Error('Simulated network failure'), { config }))
+  })
+  await ui.click('Dashboard')
+  await ui.waitText('Unable to load dashboard data.')
+  const failureContent = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
+  assert.doesNotMatch(failureContent, /Net balance|Budget utilisation|₹1,500\.00/)
+  await ui.evaluate(async () => {
+    const { api } = await import('/src/api/client.js')
+    api.defaults.adapter = window.__expenseIqOriginalAdapter
+    delete window.__expenseIqOriginalAdapter
+  })
+  console.log('Dashboard: allocation and overall expense overflows withheld all totals; simulated API failure showed an error without stale financial summaries.')
 }
 
 async function verifyAuthorisation(database, apiOrigin, ownerId, ownerToken) {
@@ -545,6 +625,46 @@ async function verifyAuthorisation(database, apiOrigin, ownerId, ownerToken) {
   console.log('Authorisation: two users were isolated; User A received 404 for User B transaction/budget read, update, and delete attempts; B records remained unchanged and absent from A lists.')
 }
 
+async function verifyAuthRateLimiting(database, apiOrigin) {
+  let blocked
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const response = await fetch(`${apiOrigin}/api/auth/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'owner@example.test', password: 'wrong-password' }),
+      signal: AbortSignal.timeout(5000),
+    })
+    const data = await response.json()
+    if (response.status === 429) {
+      blocked = data
+      break
+    }
+    assert.equal(response.status, 401)
+  }
+  assert.equal(blocked?.error?.code, 'RATE_LIMITED')
+
+  let registrationBlocked
+  for (let attempt = 0; attempt < 7; attempt += 1) {
+    const response = await fetch(`${apiOrigin}/api/auth/register`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: 'registration-throttle@example.test' }),
+      signal: AbortSignal.timeout(5000),
+    })
+    const data = await response.json()
+    if (response.status === 429) {
+      registrationBlocked = data
+      break
+    }
+    assert.equal(response.status, 400)
+  }
+  assert.equal(registrationBlocked?.error?.code, 'RATE_LIMITED')
+  assert.equal(await database.collection('users').countDocuments({
+    email: 'registration-throttle@example.test',
+  }), 0)
+  console.log('Authentication throttling: repeated normalized-account login failures and registration requests were limited with HTTP 429.')
+}
+
 async function verifyAuthentication(page, database, apiOrigin, jwtSecret) {
   const ui = browserActions(page)
   const email = 'owner@example.test'
@@ -570,6 +690,9 @@ async function verifyAuthentication(page, database, apiOrigin, jwtSecret) {
 
   await ui.click('Create an account')
   await ui.waitText('Create your account')
+  await ui.click('Create account')
+  await ui.waitText('Name must be at least 2 characters.')
+  assert.equal(await database.collection('users').countDocuments(), 0)
   await ui.fill('#name', 'Phase Four Owner')
   await fillCredentials('OWNER@example.test', password)
   await ui.evaluate(() => {
@@ -577,6 +700,13 @@ async function verifyAuthentication(page, database, apiOrigin, jwtSecret) {
     document.querySelector('form').requestSubmit()
   })
   await ui.waitText('Dashboard')
+  await ui.waitText('No transactions this month')
+  const emptyDashboard = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
+  assert.match(emptyDashboard, /Income\s+₹0\.00/)
+  assert.match(emptyDashboard, /Expenses\s+₹0\.00/)
+  assert.match(emptyDashboard, /Net balance\s+₹0\.00/)
+  assert.match(emptyDashboard, /Budget utilisation\s+No budget/)
+  assert.match(emptyDashboard, /No budgets this month/)
   const user = await database.collection('users').findOne({ email })
   assert.ok(user?._id, 'Browser registration must persist a normalized user')
   assert.match(user.passwordHash, /^\$2[aby]\$/)
@@ -637,7 +767,7 @@ async function verifyAuthentication(page, database, apiOrigin, jwtSecret) {
     sessionStorage.setItem('expenseiq_token', current)
     return preserved
   }), true, 'A late 401 for an old token must preserve a replacement session')
-  console.log('Auth: browser registration, duplicate and bad-password messages, login, profile restore, logout, expired/invalid token cleanup, and stale 401 protection passed. MongoDB persisted one normalized owner with a bcrypt hash.')
+  console.log('Auth/dashboard empty state: registration, duplicate and bad-password messages, login, profile restore, logout, expired/invalid token cleanup, stale 401 protection, and zero-value dashboard state passed. MongoDB persisted one normalized owner with a bcrypt hash.')
   return { ownerId: String(user._id), token }
 }
 
@@ -724,6 +854,7 @@ async function run() {
     await verifyBudgets(page, database, owner.ownerId)
     await verifyDashboard(page, database, apiOrigin, owner.ownerId, owner.token)
     await verifyAuthorisation(database, apiOrigin, owner.ownerId, owner.token)
+    await verifyAuthRateLimiting(database, apiOrigin)
   } finally {
     page?.close()
     const stopped = await Promise.allSettled([

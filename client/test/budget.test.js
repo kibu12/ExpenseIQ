@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { calculateBudgetUtilisation } from '../src/utils/budget.js'
+import { addSafePaise, calculateBudgetUtilisation } from '../src/utils/budget.js'
 
 const zeroUtilisation = { totalAllocatedPaise: 0, actualPaise: 0, percentage: 0 }
 
@@ -80,7 +80,7 @@ test('fails explicitly when allocations overflow, including later valid entries'
 
   assert.throws(
     () => calculateBudgetUtilisation([], budgets),
-    { name: 'RangeError', message: 'Budget totals exceed the safe integer range.' },
+    { name: 'RangeError', message: 'Financial totals exceed the safe integer range.' },
   )
 })
 
@@ -94,6 +94,14 @@ test('fails explicitly when actual spending overflows, including later valid ent
 
   assert.throws(
     () => calculateBudgetUtilisation(expenses, budgets),
-    { name: 'RangeError', message: 'Budget totals exceed the safe integer range.' },
+    { name: 'RangeError', message: 'Financial totals exceed the safe integer range.' },
+  )
+})
+
+test('checked paise addition accepts the safe boundary and rejects overflow', () => {
+  assert.equal([Number.MAX_SAFE_INTEGER].reduce(addSafePaise, 0), Number.MAX_SAFE_INTEGER)
+  assert.throws(
+    () => [Number.MAX_SAFE_INTEGER, 1, 1].reduce(addSafePaise, 0),
+    { name: 'RangeError', message: 'Financial totals exceed the safe integer range.' },
   )
 })

@@ -1,0 +1,2267 @@
+diff --git a/README.md b/README.md
+index aee9bfd..7c346c6 100644
+--- a/README.md
++++ b/README.md
+@@ -135,3 +135,9 @@ Phase 4 provides browser-verified authentication, transaction, budget, dashboard
+ and cross-user authorization workflows on the Phase 2 MongoDB APIs. See
+ [docs/PHASE_4_INTEGRATION.md](docs/PHASE_4_INTEGRATION.md) for the architecture,
+ verified scenarios, actual test results, and limitations.
++
++Phase 5 adds authentication throttling, checked financial aggregation, and
++expanded regression/security coverage. See
++[docs/PHASE_5_SECURITY_AUDIT.md](docs/PHASE_5_SECURITY_AUDIT.md) and
++[docs/PHASE_5_TEST_REPORT.md](docs/PHASE_5_TEST_REPORT.md) for findings and
++executed verification results.
+diff --git a/client/src/App.jsx b/client/src/App.jsx
+index ba2c3d5..a2eb6b6 100644
+--- a/client/src/App.jsx
++++ b/client/src/App.jsx
+@@ -1,14 +1,16 @@
++import { lazy, Suspense } from 'react'
+ import { BrowserRouter, Navigate, Outlet, Route, Routes, useLocation } from 'react-router-dom'
+ import AppLayout from './components/AppLayout'
+ import { Loading } from './components/Feedback'
+ import { AuthProvider } from './context/AuthContext'
+ import { useAuth } from './context/auth'
+ import Budgets from './pages/Budgets'
+-import Dashboard from './pages/Dashboard'
+ import Login from './pages/Login'
+ import Register from './pages/Register'
+ import Transactions from './pages/Transactions'
+ 
++const Dashboard = lazy(() => import('./pages/Dashboard'))
++
+ function ProtectedRoutes() {
+   const { user, loading } = useAuth()
+   const location = useLocation()
+@@ -30,7 +32,11 @@ function AppRoutes() {
+       <Route path="/register" element={<AuthRoute><Register /></AuthRoute>} />
+       <Route element={<ProtectedRoutes />}>
+         <Route element={<AppLayout />}>
+-          <Route path="/dashboard" element={<Dashboard />} />
++          <Route path="/dashboard" element={
++            <Suspense fallback={<Loading label="Loading your dashboard..." />}>
++              <Dashboard />
++            </Suspense>
++          } />
+           <Route path="/transactions" element={<Transactions />} />
+           <Route path="/budgets" element={<Budgets />} />
+         </Route>
+diff --git a/client/src/pages/Budgets.jsx b/client/src/pages/Budgets.jsx
+index 446c68a..a5f0977 100644
+--- a/client/src/pages/Budgets.jsx
++++ b/client/src/pages/Budgets.jsx
+@@ -6,6 +6,7 @@ import { Alert, Loading } from '../components/Feedback'
+ import Modal from '../components/Modal'
+ import { formatCurrency, rupeesToPaise } from '../utils/money'
+ import { toLocalMonthBounds } from '../utils/date'
++import { addSafePaise } from '../utils/budget'
+ 
+ export default function Budgets() {
+   const now = new Date()
+@@ -124,6 +125,20 @@ export default function Budgets() {
+ 
+   const monthName = new Intl.DateTimeFormat('en-IN', { month: 'long' }).format(new Date(year, month - 1, 1))
+   const inputClass = 'mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100'
++  let calculatedBudgets = []
++  let calculationError = ''
++  try {
++    calculatedBudgets = budgets.map((budget) => {
++      const actual = transactions
++        .filter((item) => item.category === budget.category)
++        .reduce((sum, item) => addSafePaise(sum, item.amountPaise), 0)
++      return { ...budget, actual }
++    })
++  } catch (error) {
++    if (!(error instanceof RangeError)) throw error
++    calculationError = 'Budget totals exceed the safe integer range and cannot be displayed.'
++  }
++
+   return (
+     <div>
+       <div className="flex flex-col gap-4 sm:flex-row sm:items-center sm:justify-between">
+@@ -150,12 +165,12 @@ export default function Budgets() {
+       </div>
+ 
+       {error && <div className="mt-5"><Alert>{error}</Alert></div>}
+-      {loading ? <Loading /> : (
++      {loading ? <Loading /> : calculationError ? (
++        <div className="mt-5"><Alert>{calculationError}</Alert></div>
++      ) : (
+         <div className="mt-5 grid gap-4 md:grid-cols-2">
+-          {budgets.map((budget) => {
+-            const actual = transactions
+-              .filter((item) => item.category === budget.category)
+-              .reduce((sum, item) => sum + item.amountPaise, 0)
++          {calculatedBudgets.map((budget) => {
++            const { actual } = budget
+             const remaining = budget.limitPaise - actual
+             const progress = Math.min(100, (actual / budget.limitPaise) * 100)
+             return (
+diff --git a/client/src/pages/Dashboard.jsx b/client/src/pages/Dashboard.jsx
+index df7107a..2d379bd 100644
+--- a/client/src/pages/Dashboard.jsx
++++ b/client/src/pages/Dashboard.jsx
+@@ -7,17 +7,7 @@ import { listBudgets } from '../api/budgets'
+ import { Alert, Loading } from '../components/Feedback'
+ import { formatCurrency } from '../utils/money'
+ import { formatDate, toLocalMonthBounds } from '../utils/date'
+-import { calculateBudgetUtilisation } from '../utils/budget'
+-
+-function sumTransactionAmounts(items) {
+-  return items.reduce((sum, item) => {
+-    const next = sum + item.amountPaise
+-    if (!Number.isSafeInteger(next)) {
+-      throw new RangeError('Dashboard totals exceed the safe integer range.')
+-    }
+-    return next
+-  }, 0)
+-}
++import { addSafePaise, calculateBudgetUtilisation } from '../utils/budget'
+ 
+ export default function Dashboard() {
+   const navigate = useNavigate()
+@@ -67,8 +57,8 @@ export default function Dashboard() {
+   let budgetUtilisation, totalIncome, totalExpenses
+   try {
+     budgetUtilisation = calculateBudgetUtilisation(expenses, budgets)
+-    totalIncome = sumTransactionAmounts(income)
+-    totalExpenses = sumTransactionAmounts(expenses)
++    totalIncome = income.reduce((sum, item) => addSafePaise(sum, item.amountPaise), 0)
++    totalExpenses = expenses.reduce((sum, item) => addSafePaise(sum, item.amountPaise), 0)
+   } catch (calculationError) {
+     if (!(calculationError instanceof RangeError)) throw calculationError
+     return <Alert>Dashboard totals exceed the safe integer range and cannot be displayed.</Alert>
+@@ -79,10 +69,10 @@ export default function Dashboard() {
+     : 'No budget'
+ 
+   const categoryTotals = expenses.reduce((groups, item) => {
+-    groups[item.category] = (groups[item.category] || 0) + item.amountPaise
++    groups.set(item.category, addSafePaise(groups.get(item.category) || 0, item.amountPaise))
+     return groups
+-  }, {})
+-  const categoryData = Object.entries(categoryTotals)
++  }, new Map())
++  const categoryData = [...categoryTotals]
+     .map(([name, value]) => ({ name, value }))
+     .sort((a, b) => b.value - a.value)
+ 
+diff --git a/client/src/pages/Transactions.jsx b/client/src/pages/Transactions.jsx
+index 2066a51..2a32cad 100644
+--- a/client/src/pages/Transactions.jsx
++++ b/client/src/pages/Transactions.jsx
+@@ -1,4 +1,4 @@
+-import { useEffect, useState } from 'react'
++import { useEffect, useRef, useState } from 'react'
+ import { Edit3, Plus, Trash2 } from 'lucide-react'
+ import { createTransaction, deleteTransaction, listTransactions, updateTransaction } from '../api/transactions'
+ import { Alert, Loading } from '../components/Feedback'
+@@ -27,6 +27,7 @@ export default function Transactions() {
+   const [form, setForm] = useState(emptyForm)
+   const [formError, setFormError] = useState('')
+   const [pending, setPending] = useState(false)
++  const submitting = useRef(false)
+ 
+   useEffect(() => {
+     let ignore = false
+@@ -77,11 +78,13 @@ export default function Transactions() {
+ 
+   const submit = async (event) => {
+     event.preventDefault()
++    if (submitting.current) return
+     setFormError('')
+     const amountPaise = rupeesToPaise(form.amountRupees)
+     if (!form.title.trim()) return setFormError('Enter a transaction title.')
+     if (!amountPaise) return setFormError('Enter a positive amount with at most two decimal places.')
+     if (!form.category.trim()) return setFormError('Enter a category.')
++    submitting.current = true
+     setPending(true)
+     try {
+       const payload = {
+@@ -100,6 +103,7 @@ export default function Transactions() {
+     } catch (requestError) {
+       setFormError(requestError.response?.data?.error?.message || 'Unable to save the transaction.')
+     } finally {
++      submitting.current = false
+       setPending(false)
+     }
+   }
+diff --git a/client/src/utils/budget.js b/client/src/utils/budget.js
+index 4391e30..1cefaa2 100644
+--- a/client/src/utils/budget.js
++++ b/client/src/utils/budget.js
+@@ -1,7 +1,11 @@
+-function addPaise(sum, amount) {
++export function addSafePaise(sum, amount) {
+   const next = sum + amount
+-  if (!Number.isSafeInteger(next)) {
+-    throw new RangeError('Budget totals exceed the safe integer range.')
++  if (
++    !Number.isSafeInteger(sum)
++    || !Number.isSafeInteger(amount)
++    || !Number.isSafeInteger(next)
++  ) {
++    throw new RangeError('Financial totals exceed the safe integer range.')
+   }
+   return next
+ }
+@@ -18,7 +22,7 @@ export function calculateBudgetUtilisation(expenses, budgets) {
+   )
+   const totalAllocatedPaise = budgets.reduce((sum, budget) => {
+     if (!Number.isSafeInteger(budget.limitPaise) || budget.limitPaise <= 0) return sum
+-    return addPaise(sum, budget.limitPaise)
++    return addSafePaise(sum, budget.limitPaise)
+   }, 0)
+   const actualPaise = expenses.reduce((sum, transaction) => {
+     if (
+@@ -29,7 +33,7 @@ export function calculateBudgetUtilisation(expenses, budgets) {
+     ) {
+       return sum
+     }
+-    return addPaise(sum, transaction.amountPaise)
++    return addSafePaise(sum, transaction.amountPaise)
+   }, 0)
+ 
+   if (!Number.isSafeInteger(totalAllocatedPaise) || totalAllocatedPaise <= 0) {
+diff --git a/client/src/utils/money.js b/client/src/utils/money.js
+index 9e1c65b..50f8e6d 100644
+--- a/client/src/utils/money.js
++++ b/client/src/utils/money.js
+@@ -7,7 +7,9 @@ export function rupeesToPaise(value) {
+ }
+ 
+ export function paiseToRupees(paise) {
+-  if (!Number.isSafeInteger(paise)) return '0.00'
++  if (!Number.isSafeInteger(paise)) {
++    throw new RangeError('Paise amount must be a safe integer.')
++  }
+   const absolute = Math.abs(paise)
+   const whole = Math.floor(absolute / 100)
+   const fraction = String(absolute % 100).padStart(2, '0')
+@@ -19,7 +21,9 @@ export function paiseToRupees(paise) {
+ }
+ 
+ export function formatCurrency(paise) {
+-  if (!Number.isSafeInteger(paise)) return '₹0.00'
++  if (!Number.isSafeInteger(paise)) {
++    throw new RangeError('Paise amount must be a safe integer.')
++  }
+   return paise < 0
+     ? `-₹${paiseToRupees(Math.abs(paise))}`
+     : `₹${paiseToRupees(paise)}`
+diff --git a/client/test/budget.test.js b/client/test/budget.test.js
+index 7a0a3ef..6e35cb7 100644
+--- a/client/test/budget.test.js
++++ b/client/test/budget.test.js
+@@ -1,6 +1,6 @@
+ import assert from 'node:assert/strict'
+ import test from 'node:test'
+-import { calculateBudgetUtilisation } from '../src/utils/budget.js'
++import { addSafePaise, calculateBudgetUtilisation } from '../src/utils/budget.js'
+ 
+ const zeroUtilisation = { totalAllocatedPaise: 0, actualPaise: 0, percentage: 0 }
+ 
+@@ -80,7 +80,7 @@ test('fails explicitly when allocations overflow, including later valid entries'
+ 
+   assert.throws(
+     () => calculateBudgetUtilisation([], budgets),
+-    { name: 'RangeError', message: 'Budget totals exceed the safe integer range.' },
++    { name: 'RangeError', message: 'Financial totals exceed the safe integer range.' },
+   )
+ })
+ 
+@@ -94,6 +94,14 @@ test('fails explicitly when actual spending overflows, including later valid ent
+ 
+   assert.throws(
+     () => calculateBudgetUtilisation(expenses, budgets),
+-    { name: 'RangeError', message: 'Budget totals exceed the safe integer range.' },
++    { name: 'RangeError', message: 'Financial totals exceed the safe integer range.' },
++  )
++})
++
++test('checked paise addition accepts the safe boundary and rejects overflow', () => {
++  assert.equal([Number.MAX_SAFE_INTEGER].reduce(addSafePaise, 0), Number.MAX_SAFE_INTEGER)
++  assert.throws(
++    () => [Number.MAX_SAFE_INTEGER, 1, 1].reduce(addSafePaise, 0),
++    { name: 'RangeError', message: 'Financial totals exceed the safe integer range.' },
+   )
+ })
+diff --git a/package-lock.json b/package-lock.json
+index d4faf5e..4233a3f 100644
+--- a/package-lock.json
++++ b/package-lock.json
+@@ -2149,6 +2149,44 @@
+         "@types/webidl-conversions": "*"
+       }
+     },
++    "node_modules/accepts": {
++      "version": "2.0.0",
++      "resolved": "https://registry.npmjs.org/accepts/-/accepts-2.0.0.tgz",
++      "integrity": "sha512-5cvg6CtKwfgdmVqY1WIiXKc3Q1bkRqGLi+2W/6ao+6Y7gu/RCwRuAhGEzh5B4KlszSuTLgZYuqFqo5bImjNKng==",
++      "license": "MIT",
++      "dependencies": {
++        "mime-types": "^3.0.0",
++        "negotiator": "^1.0.0"
++      },
++      "engines": {
++        "node": ">= 0.6"
++      }
++    },
++    "node_modules/accepts/node_modules/mime-db": {
++      "version": "1.54.0",
++      "resolved": "https://registry.npmjs.org/mime-db/-/mime-db-1.54.0.tgz",
++      "integrity": "sha512-aU5EJuIN2WDemCcAp2vFBfp/m4EAhWJnUNSSw0ixs7/kXbd6Pg64EmwJkNdFhB8aWt1sH2CTXrLxo/iAGV3oPQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.6"
++      }
++    },
++    "node_modules/accepts/node_modules/mime-types": {
++      "version": "3.0.2",
++      "resolved": "https://registry.npmjs.org/mime-types/-/mime-types-3.0.2.tgz",
++      "integrity": "sha512-Lbgzdk0h4juoQ9fCKXW4by0UJqj+nOOrI9MJ1sSj4nI8aI2eo1qmvQEie4VD1glsS250n15LsWsYtCugiStS5A==",
++      "license": "MIT",
++      "dependencies": {
++        "mime-db": "^1.54.0"
++      },
++      "engines": {
++        "node": ">=18"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/agent-base": {
+       "version": "6.0.2",
+       "resolved": "https://registry.npmjs.org/agent-base/-/agent-base-6.0.2.tgz",
+@@ -2378,6 +2416,30 @@
+         "url": "https://github.com/sponsors/sindresorhus"
+       }
+     },
++    "node_modules/body-parser": {
++      "version": "2.4.0",
++      "resolved": "https://registry.npmjs.org/body-parser/-/body-parser-2.4.0.tgz",
++      "integrity": "sha512-Ifk1KcLrxaGt1occQagQNFNNOqRt1LFuehEnHHzB8Z6cRgIxRU1TBaiIsUiCdA+gy5PL7Y1IX31DNKkRmxtXjQ==",
++      "license": "MIT",
++      "dependencies": {
++        "bytes": "^3.1.2",
++        "content-type": "^2.1.0",
++        "debug": "^4.4.3",
++        "http-errors": "^2.0.1",
++        "iconv-lite": "^0.7.3",
++        "on-finished": "^2.4.1",
++        "qs": "^6.16.1",
++        "raw-body": "^3.0.2",
++        "type-is": "^2.1.0"
++      },
++      "engines": {
++        "node": ">=18"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/brace-expansion": {
+       "version": "1.1.22",
+       "resolved": "https://registry.npmjs.org/brace-expansion/-/brace-expansion-1.1.22.tgz",
+@@ -2411,6 +2473,15 @@
+         "node": ">=20.19.0"
+       }
+     },
++    "node_modules/bytes": {
++      "version": "3.1.2",
++      "resolved": "https://registry.npmjs.org/bytes/-/bytes-3.1.2.tgz",
++      "integrity": "sha512-/Nf7TyzTx6S3yRJObOAV7956r8cr2+Oj8AC5dt8wSP3BQAoeX58NoHyCU8P8zGkNXStjTSi6fzO6F0pBdcYbEg==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.8"
++      }
++    },
+     "node_modules/call-bind-apply-helpers": {
+       "version": "1.0.2",
+       "resolved": "https://registry.npmjs.org/call-bind-apply-helpers/-/call-bind-apply-helpers-1.0.2.tgz",
+@@ -2589,6 +2660,32 @@
+         "url": "https://github.com/open-cli-tools/concurrently?sponsor=1"
+       }
+     },
++    "node_modules/content-disposition": {
++      "version": "2.0.1",
++      "resolved": "https://registry.npmjs.org/content-disposition/-/content-disposition-2.0.1.tgz",
++      "integrity": "sha512-e+H0ZXHSWYrENhQzw1LPuP4oF5MzVKmDU6d3hxlvaPEYLLg62MxtQNPRx4SYSuYJSBUgnQIG4HIN2tEtNv7Dog==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=18"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
++    "node_modules/content-type": {
++      "version": "2.1.0",
++      "resolved": "https://registry.npmjs.org/content-type/-/content-type-2.1.0.tgz",
++      "integrity": "sha512-mj7UPXE0jaqaOsukNZRUEfEi2AcL7C/vwmwcHV0O97eO1E1pxBZuyjlZrx5seTaNBg1U6+o35wpa35Qfcc+7ag==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=18"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/cookie": {
+       "version": "1.1.1",
+       "resolved": "https://registry.npmjs.org/cookie/-/cookie-1.1.1.tgz",
+@@ -2771,6 +2868,15 @@
+         "node": ">=0.4.0"
+       }
+     },
++    "node_modules/depd": {
++      "version": "2.0.0",
++      "resolved": "https://registry.npmjs.org/depd/-/depd-2.0.0.tgz",
++      "integrity": "sha512-g7nH6P6dyDioJogAAGprGpCtVImJhpPk/roCzdb3fIh61/s/nPsfR6onyMwkCAR/OlC3yBC0lESvUoQEAssIrw==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.8"
++      }
++    },
+     "node_modules/detect-libc": {
+       "version": "2.1.2",
+       "resolved": "https://registry.npmjs.org/detect-libc/-/detect-libc-2.1.2.tgz",
+@@ -2806,6 +2912,12 @@
+         "node": ">= 0.4"
+       }
+     },
++    "node_modules/ee-first": {
++      "version": "1.1.1",
++      "resolved": "https://registry.npmjs.org/ee-first/-/ee-first-1.1.1.tgz",
++      "integrity": "sha512-WMwm9LhRUo+WUaRN+vRuETqG89IgZphVSNkdFgeb6sS/E4OrDIN7t48CAewSHXc6C8lefD8KKfr5vY61brQlow==",
++      "license": "MIT"
++    },
+     "node_modules/emoji-regex": {
+       "version": "10.6.0",
+       "resolved": "https://registry.npmjs.org/emoji-regex/-/emoji-regex-10.6.0.tgz",
+@@ -2813,6 +2925,19 @@
+       "dev": true,
+       "license": "MIT"
+     },
++    "node_modules/encodeurl": {
++      "version": "2.0.3",
++      "resolved": "https://registry.npmjs.org/encodeurl/-/encodeurl-2.0.3.tgz",
++      "integrity": "sha512-mIteYONiEfc4xWf2F1WXovh1c8npzS00vNeiUPdwFF+QlVJni+gNvpQltLMQhob8rew/bWWc/bGTuUr0EUGt0w==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.8"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/enhanced-resolve": {
+       "version": "5.27.2",
+       "resolved": "https://registry.npmjs.org/enhanced-resolve/-/enhanced-resolve-5.27.2.tgz",
+@@ -2894,6 +3019,21 @@
+         "node": ">=6"
+       }
+     },
++    "node_modules/escape-html": {
++      "version": "1.0.3",
++      "resolved": "https://registry.npmjs.org/escape-html/-/escape-html-1.0.3.tgz",
++      "integrity": "sha512-NiSupZ4OeuGwr68lGIeym/ksIZMJodUGOSCZ/FSnTxcrekbvqrgdUxlJOMpijaKZVjAJrWrGs/6Jy8OMuyj9ow==",
++      "license": "MIT"
++    },
++    "node_modules/etag": {
++      "version": "1.8.1",
++      "resolved": "https://registry.npmjs.org/etag/-/etag-1.8.1.tgz",
++      "integrity": "sha512-aIL5Fx7mawVa300al2BnEE4iNvo1qETxLrPI/o05L7z6go7fCw1J6EQmbK4FmJ2AS7kgVF/KEZWufBfdClMcPg==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.6"
++      }
++    },
+     "node_modules/eventemitter3": {
+       "version": "5.0.4",
+       "resolved": "https://registry.npmjs.org/eventemitter3/-/eventemitter3-5.0.4.tgz",
+@@ -2910,6 +3050,102 @@
+         "bare-events": "^2.7.0"
+       }
+     },
++    "node_modules/express": {
++      "version": "5.3.0",
++      "resolved": "https://registry.npmjs.org/express/-/express-5.3.0.tgz",
++      "integrity": "sha512-qCqy1xSoaugxOD4IVHb1ZWdkvCF2W3aE2okKouWj8VwJ+ztskSiXoBnCSJqfKT+cVPJhuJqe9YLbY425+Zh00g==",
++      "license": "MIT",
++      "dependencies": {
++        "accepts": "^2.0.0",
++        "body-parser": "^2.3.0",
++        "content-disposition": "^2.0.1",
++        "content-type": "^2.0.0",
++        "cookie": "^0.7.1",
++        "cookie-signature": "^1.2.1",
++        "debug": "^4.4.0",
++        "depd": "^2.0.0",
++        "encodeurl": "^2.0.0",
++        "escape-html": "^1.0.3",
++        "etag": "^1.8.1",
++        "finalhandler": "^2.1.0",
++        "fresh": "^2.0.0",
++        "http-errors": "^2.0.0",
++        "merge-descriptors": "^2.0.0",
++        "mime-types": "^3.0.0",
++        "on-finished": "^2.4.1",
++        "once": "^1.4.0",
++        "parseurl": "^1.3.3",
++        "proxy-addr": "^2.0.8",
++        "qs": "^6.16.0",
++        "range-parser": "^1.2.1",
++        "router": "^2.2.0",
++        "send": "^1.1.0",
++        "serve-static": "^2.2.0",
++        "statuses": "^2.0.1",
++        "type-is": "^2.1.0",
++        "vary": "^1.1.2"
++      },
++      "engines": {
++        "node": ">= 18"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
++    "node_modules/express-rate-limit": {
++      "version": "8.7.6",
++      "resolved": "https://registry.npmjs.org/express-rate-limit/-/express-rate-limit-8.7.6.tgz",
++      "integrity": "sha512-dJhOEVq65pkGdDvM1sw/w8FbZTC+zvbfK53sW/7wXLnIaNw6p9lD9R5jz87T1XAyOKrxU8ICDlibW9VvlZ9p4Q==",
++      "license": "MIT",
++      "dependencies": {
++        "debug": "^4.4.3",
++        "ip-address": "^10.2.0"
++      },
++      "engines": {
++        "node": ">= 16"
++      },
++      "funding": {
++        "url": "https://github.com/sponsors/express-rate-limit"
++      },
++      "peerDependencies": {
++        "express": ">= 4.11"
++      }
++    },
++    "node_modules/express/node_modules/cookie": {
++      "version": "0.7.2",
++      "resolved": "https://registry.npmjs.org/cookie/-/cookie-0.7.2.tgz",
++      "integrity": "sha512-yki5XnKuf750l50uGTllt6kKILY4nQ1eNIQatoXEByZ5dWgnKqbnqmTrBE5B4N7lrMJKQ2ytWMiTO2o0v6Ew/w==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.6"
++      }
++    },
++    "node_modules/express/node_modules/mime-db": {
++      "version": "1.54.0",
++      "resolved": "https://registry.npmjs.org/mime-db/-/mime-db-1.54.0.tgz",
++      "integrity": "sha512-aU5EJuIN2WDemCcAp2vFBfp/m4EAhWJnUNSSw0ixs7/kXbd6Pg64EmwJkNdFhB8aWt1sH2CTXrLxo/iAGV3oPQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.6"
++      }
++    },
++    "node_modules/express/node_modules/mime-types": {
++      "version": "3.0.2",
++      "resolved": "https://registry.npmjs.org/mime-types/-/mime-types-3.0.2.tgz",
++      "integrity": "sha512-Lbgzdk0h4juoQ9fCKXW4by0UJqj+nOOrI9MJ1sSj4nI8aI2eo1qmvQEie4VD1glsS250n15LsWsYtCugiStS5A==",
++      "license": "MIT",
++      "dependencies": {
++        "mime-db": "^1.54.0"
++      },
++      "engines": {
++        "node": ">=18"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/fast-fifo": {
+       "version": "1.3.2",
+       "resolved": "https://registry.npmjs.org/fast-fifo/-/fast-fifo-1.3.2.tgz",
+@@ -2955,6 +3191,27 @@
+         "node": ">=8"
+       }
+     },
++    "node_modules/finalhandler": {
++      "version": "2.1.1",
++      "resolved": "https://registry.npmjs.org/finalhandler/-/finalhandler-2.1.1.tgz",
++      "integrity": "sha512-S8KoZgRZN+a5rNwqTxlZZePjT/4cnm0ROV70LedRHZ0p8u9fRID0hJUZQpkKLzro8LfmC8sx23bY6tVNxv8pQA==",
++      "license": "MIT",
++      "dependencies": {
++        "debug": "^4.4.0",
++        "encodeurl": "^2.0.0",
++        "escape-html": "^1.0.3",
++        "on-finished": "^2.4.1",
++        "parseurl": "^1.3.3",
++        "statuses": "^2.0.1"
++      },
++      "engines": {
++        "node": ">= 18.0.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/find-cache-dir": {
+       "version": "3.3.2",
+       "resolved": "https://registry.npmjs.org/find-cache-dir/-/find-cache-dir-3.3.2.tgz",
+@@ -3041,6 +3298,24 @@
+         "url": "https://ko-fi.com/tunnckoCore/commissions"
+       }
+     },
++    "node_modules/forwarded": {
++      "version": "0.2.0",
++      "resolved": "https://registry.npmjs.org/forwarded/-/forwarded-0.2.0.tgz",
++      "integrity": "sha512-buRG0fpBtRHSTCOASe6hD258tEubFoRLb4ZNA6NxMVHNw2gOcwHo9wyablzMzOA5z9xA9L1KNjk/Nt6MT9aYow==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.6"
++      }
++    },
++    "node_modules/fresh": {
++      "version": "2.0.0",
++      "resolved": "https://registry.npmjs.org/fresh/-/fresh-2.0.0.tgz",
++      "integrity": "sha512-Rx/WycZ60HOaqLKAi6cHRKKI7zxWbJ31MhntmtwMoaTeF7XFH9hhBp8vITaMidfljRQ6eYWCKkaTK+ykVJHP2A==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.8"
++      }
++    },
+     "node_modules/fsevents": {
+       "version": "2.3.3",
+       "resolved": "https://registry.npmjs.org/fsevents/-/fsevents-2.3.3.tgz",
+@@ -3206,6 +3481,26 @@
+         "node": ">= 0.4"
+       }
+     },
++    "node_modules/http-errors": {
++      "version": "2.0.1",
++      "resolved": "https://registry.npmjs.org/http-errors/-/http-errors-2.0.1.tgz",
++      "integrity": "sha512-4FbRdAX+bSdmo4AUFuS0WNiPz8NgFt+r8ThgNWmlrjQjt1Q7ZR9+zTlce2859x4KSXrwIsaeTqDoKQmtP8pLmQ==",
++      "license": "MIT",
++      "dependencies": {
++        "depd": "~2.0.0",
++        "inherits": "~2.0.4",
++        "setprototypeof": "~1.2.0",
++        "statuses": "~2.0.2",
++        "toidentifier": "~1.0.1"
++      },
++      "engines": {
++        "node": ">= 0.8"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/https-proxy-agent": {
+       "version": "5.0.1",
+       "resolved": "https://registry.npmjs.org/https-proxy-agent/-/https-proxy-agent-5.0.1.tgz",
+@@ -3219,6 +3514,22 @@
+         "node": ">= 6"
+       }
+     },
++    "node_modules/iconv-lite": {
++      "version": "0.7.3",
++      "resolved": "https://registry.npmjs.org/iconv-lite/-/iconv-lite-0.7.3.tgz",
++      "integrity": "sha512-IKXpvIzjnC9XTAUbVBcMfGS0EPaIXtW6v+zr+RRp+hqULEpo0owZax6wyRwPOJbWbzjYspQwusTsfVr0ifh4uQ==",
++      "license": "MIT",
++      "dependencies": {
++        "safer-buffer": ">= 2.1.2 < 3.0.0"
++      },
++      "engines": {
++        "node": ">=0.10.0"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/ignore-by-default": {
+       "version": "1.0.1",
+       "resolved": "https://registry.npmjs.org/ignore-by-default/-/ignore-by-default-1.0.1.tgz",
+@@ -3236,6 +3547,12 @@
+         "url": "https://opencollective.com/immer"
+       }
+     },
++    "node_modules/inherits": {
++      "version": "2.0.4",
++      "resolved": "https://registry.npmjs.org/inherits/-/inherits-2.0.4.tgz",
++      "integrity": "sha512-k/vGaX4/Yla3WzyMCvTQOXYeIHvqOKtnqBduzTHpzpQZzAskKMhZ2K+EnBiSM9zGSoIFeMpXKxa4dYeZIQqewQ==",
++      "license": "ISC"
++    },
+     "node_modules/internmap": {
+       "version": "2.0.3",
+       "resolved": "https://registry.npmjs.org/internmap/-/internmap-2.0.3.tgz",
+@@ -3245,6 +3562,24 @@
+         "node": ">=12"
+       }
+     },
++    "node_modules/ip-address": {
++      "version": "10.7.7",
++      "resolved": "https://registry.npmjs.org/ip-address/-/ip-address-10.7.7.tgz",
++      "integrity": "sha512-He15rAs4jip5AEAz7XM9L+S6Y8LBMIDj6YewbYuJfmDnOCKWb+3TLOGnHFBTAIW7wpm5ohtZ+Xyo5PEaG+O2vQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 12"
++      }
++    },
++    "node_modules/ipaddr.js": {
++      "version": "1.9.1",
++      "resolved": "https://registry.npmjs.org/ipaddr.js/-/ipaddr.js-1.9.1.tgz",
++      "integrity": "sha512-0KI/607xoxSToH7GjN1FfSbLoU0+btTicjsQSWQlh/hZykN8KpmMf7uYwPW3R+akZ6R/w18ZlXSHBYXiYUPO3g==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.10"
++      }
++    },
+     "node_modules/is-binary-path": {
+       "version": "2.1.0",
+       "resolved": "https://registry.npmjs.org/is-binary-path/-/is-binary-path-2.1.0.tgz",
+@@ -3291,6 +3626,12 @@
+         "node": ">=0.12.0"
+       }
+     },
++    "node_modules/is-promise": {
++      "version": "4.0.0",
++      "resolved": "https://registry.npmjs.org/is-promise/-/is-promise-4.0.0.tgz",
++      "integrity": "sha512-hvpoI6korhJMnej285dSg6nu1+e6uxs7zG3BYAm5byqDsgJNWwxzM6z6iZiAgQR4TJ30JmBTOwqZUw3WlyH3AQ==",
++      "license": "MIT"
++    },
+     "node_modules/jiti": {
+       "version": "2.7.0",
+       "resolved": "https://registry.npmjs.org/jiti/-/jiti-2.7.0.tgz",
+@@ -3647,12 +3988,37 @@
+         "node": ">= 0.4"
+       }
+     },
++    "node_modules/media-typer": {
++      "version": "1.1.1",
++      "resolved": "https://registry.npmjs.org/media-typer/-/media-typer-1.1.1.tgz",
++      "integrity": "sha512-yz3xRaG20c6/BOzvYoDaGtPmGscs7YivItZEEqe6GbwNfHuxu9YNmvnEkMzKldAGY4/80pRcQRZSEnhquk9XuQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.8"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/memory-pager": {
+       "version": "1.5.0",
+       "resolved": "https://registry.npmjs.org/memory-pager/-/memory-pager-1.5.0.tgz",
+       "integrity": "sha512-ZS4Bp4r/Zoeq6+NLJpP+0Zzm0pR8whtGPf1XExKLJBAczGMnSi3It14OiNCStjQjM6NU1okjQGSxgEZN8eBYKg==",
+       "license": "MIT"
+     },
++    "node_modules/merge-descriptors": {
++      "version": "2.0.0",
++      "resolved": "https://registry.npmjs.org/merge-descriptors/-/merge-descriptors-2.0.0.tgz",
++      "integrity": "sha512-Snk314V5ayFLhp3fkUREub6WtjBfPdCPY1Ln8/8munuLuiYhsABgBVWsozAG+MWMbVEvcdcpbi9R7ww22l9Q3g==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=18"
++      },
++      "funding": {
++        "url": "https://github.com/sponsors/sindresorhus"
++      }
++    },
+     "node_modules/methods": {
+       "version": "1.1.2",
+       "resolved": "https://registry.npmjs.org/methods/-/methods-1.1.2.tgz",
+@@ -3876,6 +4242,22 @@
+         "node": ">=20"
+       }
+     },
++    "node_modules/negotiator": {
++      "version": "1.1.0",
++      "resolved": "https://registry.npmjs.org/negotiator/-/negotiator-1.1.0.tgz",
++      "integrity": "sha512-NMPBRMJgiQHjbd8phG3Vebdx4kZ1H121rbl5IkMqeOsahptB9BKo/d7oJ3zTXqTgagn2bWlNSXkh0QUGM31RYg==",
++      "license": "MIT",
++      "dependencies": {
++        "content-type": "^2.1.0"
++      },
++      "engines": {
++        "node": ">=18"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/new-find-package-json": {
+       "version": "2.0.0",
+       "resolved": "https://registry.npmjs.org/new-find-package-json/-/new-find-package-json-2.0.0.tgz",
+@@ -3953,6 +4335,22 @@
+         "url": "https://github.com/sponsors/ljharb"
+       }
+     },
++    "node_modules/on-finished": {
++      "version": "2.4.2",
++      "resolved": "https://registry.npmjs.org/on-finished/-/on-finished-2.4.2.tgz",
++      "integrity": "sha512-ATWUv387i+nLD49EiDoOft5scf32Vsdz3ktrQJG9bi7jRFmaXTssvyvj1EmeKVVgvesbqUtvQQvaS2TpTukAZQ==",
++      "license": "MIT",
++      "dependencies": {
++        "ee-first": "1.1.1"
++      },
++      "engines": {
++        "node": ">= 0.8"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/once": {
+       "version": "1.4.0",
+       "resolved": "https://registry.npmjs.org/once/-/once-1.4.0.tgz",
+@@ -4001,6 +4399,15 @@
+         "node": ">=6"
+       }
+     },
++    "node_modules/parseurl": {
++      "version": "1.3.3",
++      "resolved": "https://registry.npmjs.org/parseurl/-/parseurl-1.3.3.tgz",
++      "integrity": "sha512-CiyeOxFT/JZyN5m0z9PfXw4SCBJ6Sygz1Dpl0wqjlhDEGGBP1GnsUVEL0p63hoG1fcj3fHynXi9NYO4nWOL+qQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.8"
++      }
++    },
+     "node_modules/path-exists": {
+       "version": "4.0.0",
+       "resolved": "https://registry.npmjs.org/path-exists/-/path-exists-4.0.0.tgz",
+@@ -4011,6 +4418,16 @@
+         "node": ">=8"
+       }
+     },
++    "node_modules/path-to-regexp": {
++      "version": "8.4.2",
++      "resolved": "https://registry.npmjs.org/path-to-regexp/-/path-to-regexp-8.4.2.tgz",
++      "integrity": "sha512-qRcuIdP69NPm4qbACK+aDogI5CBDMi1jKe0ry5rSQJz8JVLsC7jV8XpiJjGRLLol3N+R5ihGYcrPLTno6pAdBA==",
++      "license": "MIT",
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/pend": {
+       "version": "1.2.0",
+       "resolved": "https://registry.npmjs.org/pend/-/pend-1.2.0.tgz",
+@@ -4080,6 +4497,23 @@
+         "node": "^10 || ^12 || >=14"
+       }
+     },
++    "node_modules/proxy-addr": {
++      "version": "2.0.8",
++      "resolved": "https://registry.npmjs.org/proxy-addr/-/proxy-addr-2.0.8.tgz",
++      "integrity": "sha512-5nnx0yGyVUcY6t9RnWcARWtwT9F1D8O9rt08htPvnd49W1IgZtmLkhu9WfMzQj1cFxjHIO6connUNVW5k7AVyQ==",
++      "license": "MIT",
++      "dependencies": {
++        "forwarded": "0.2.0",
++        "ipaddr.js": "1.9.1"
++      },
++      "engines": {
++        "node": ">= 0.10"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/pstree.remy": {
+       "version": "1.1.8",
+       "resolved": "https://registry.npmjs.org/pstree.remy/-/pstree.remy-1.1.8.tgz",
+@@ -4112,6 +4546,34 @@
+         "url": "https://github.com/sponsors/ljharb"
+       }
+     },
++    "node_modules/range-parser": {
++      "version": "1.3.0",
++      "resolved": "https://registry.npmjs.org/range-parser/-/range-parser-1.3.0.tgz",
++      "integrity": "sha512-hek2mFQpPuI4E1BBKrSto+BU3e3x4xuarsbiwr3+lf7p44juvFMV0XFWQAP3xUyqXA4RrXLIoaSUGbSt056ZMw==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.6"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
++    "node_modules/raw-body": {
++      "version": "3.0.2",
++      "resolved": "https://registry.npmjs.org/raw-body/-/raw-body-3.0.2.tgz",
++      "integrity": "sha512-K5zQjDllxWkf7Z5xJdV0/B0WTNqx6vxG70zJE4N0kBs4LovmEYWJzQGxC9bS9RAKu3bgM40lrd5zoLJ12MQ5BA==",
++      "license": "MIT",
++      "dependencies": {
++        "bytes": "~3.1.2",
++        "http-errors": "~2.0.1",
++        "iconv-lite": "~0.7.0",
++        "unpipe": "~1.0.0"
++      },
++      "engines": {
++        "node": ">= 0.10"
++      }
++    },
+     "node_modules/react": {
+       "version": "19.3.1",
+       "resolved": "https://registry.npmjs.org/react/-/react-19.3.1.tgz",
+@@ -4322,6 +4784,26 @@
+         "@rolldown/binding-win32-x64-msvc": "1.4.0"
+       }
+     },
++    "node_modules/router": {
++      "version": "2.3.0",
++      "resolved": "https://registry.npmjs.org/router/-/router-2.3.0.tgz",
++      "integrity": "sha512-bpowRfGjEPe8t9R6fJIzhwmyCGAXwKvxBUsgJm+bJukwdcWmUXbMo7p22w7aYmQBPQTUMNqMV39YX0kMou3z8w==",
++      "license": "MIT",
++      "dependencies": {
++        "debug": "^4.4.0",
++        "depd": "^2.0.0",
++        "is-promise": "^4.0.0",
++        "parseurl": "^1.3.3",
++        "path-to-regexp": "^8.0.0"
++      },
++      "engines": {
++        "node": ">= 18"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/rxjs": {
+       "version": "7.8.2",
+       "resolved": "https://registry.npmjs.org/rxjs/-/rxjs-7.8.2.tgz",
+@@ -4332,6 +4814,12 @@
+         "tslib": "^2.1.0"
+       }
+     },
++    "node_modules/safer-buffer": {
++      "version": "2.1.2",
++      "resolved": "https://registry.npmjs.org/safer-buffer/-/safer-buffer-2.1.2.tgz",
++      "integrity": "sha512-YZo3K82SD7Riyi0E1EQPojLz7kpepnSQI9IyPbHHg1XXXevb5dJI7tpyN2ADxGcQbHG7vcyRHk0cbwqcQriUtg==",
++      "license": "MIT"
++    },
+     "node_modules/scheduler": {
+       "version": "0.28.0",
+       "resolved": "https://registry.npmjs.org/scheduler/-/scheduler-0.28.0.tgz",
+@@ -4350,6 +4838,76 @@
+         "node": ">=10"
+       }
+     },
++    "node_modules/send": {
++      "version": "1.2.1",
++      "resolved": "https://registry.npmjs.org/send/-/send-1.2.1.tgz",
++      "integrity": "sha512-1gnZf7DFcoIcajTjTwjwuDjzuz4PPcY2StKPlsGAQ1+YH20IRVrBaXSWmdjowTJ6u8Rc01PoYOGHXfP1mYcZNQ==",
++      "license": "MIT",
++      "dependencies": {
++        "debug": "^4.4.3",
++        "encodeurl": "^2.0.0",
++        "escape-html": "^1.0.3",
++        "etag": "^1.8.1",
++        "fresh": "^2.0.0",
++        "http-errors": "^2.0.1",
++        "mime-types": "^3.0.2",
++        "ms": "^2.1.3",
++        "on-finished": "^2.4.1",
++        "range-parser": "^1.2.1",
++        "statuses": "^2.0.2"
++      },
++      "engines": {
++        "node": ">= 18"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
++    "node_modules/send/node_modules/mime-db": {
++      "version": "1.54.0",
++      "resolved": "https://registry.npmjs.org/mime-db/-/mime-db-1.54.0.tgz",
++      "integrity": "sha512-aU5EJuIN2WDemCcAp2vFBfp/m4EAhWJnUNSSw0ixs7/kXbd6Pg64EmwJkNdFhB8aWt1sH2CTXrLxo/iAGV3oPQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.6"
++      }
++    },
++    "node_modules/send/node_modules/mime-types": {
++      "version": "3.0.2",
++      "resolved": "https://registry.npmjs.org/mime-types/-/mime-types-3.0.2.tgz",
++      "integrity": "sha512-Lbgzdk0h4juoQ9fCKXW4by0UJqj+nOOrI9MJ1sSj4nI8aI2eo1qmvQEie4VD1glsS250n15LsWsYtCugiStS5A==",
++      "license": "MIT",
++      "dependencies": {
++        "mime-db": "^1.54.0"
++      },
++      "engines": {
++        "node": ">=18"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
++    "node_modules/serve-static": {
++      "version": "2.2.1",
++      "resolved": "https://registry.npmjs.org/serve-static/-/serve-static-2.2.1.tgz",
++      "integrity": "sha512-xRXBn0pPqQTVQiC8wyQrKs2MOlX24zQ0POGaj0kultvoOCstBQM5yvOhAVSUwOMjQtTvsPWoNCHfPGwaaQJhTw==",
++      "license": "MIT",
++      "dependencies": {
++        "encodeurl": "^2.0.0",
++        "escape-html": "^1.0.3",
++        "parseurl": "^1.3.3",
++        "send": "^1.2.0"
++      },
++      "engines": {
++        "node": ">= 18"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/server": {
+       "resolved": "server",
+       "link": true
+@@ -4360,6 +4918,12 @@
+       "integrity": "sha512-irZHtTqurLna57KQG/s+fzOwv/J6XSH4cs8M/vsrY3uCaQ3S6+QJguAH0WdN47SXlk82voMZ4naWMQf8fdEoIg==",
+       "license": "MIT"
+     },
++    "node_modules/setprototypeof": {
++      "version": "1.2.0",
++      "resolved": "https://registry.npmjs.org/setprototypeof/-/setprototypeof-1.2.0.tgz",
++      "integrity": "sha512-E5LDX7Wrp85Kil5bhZv46j8jOeboKq5JMmYM3gVGdGH8xFpPWXUMsNrlODCrkoxMEeNi/XZIwuRvY4XNwYMJpw==",
++      "license": "ISC"
++    },
+     "node_modules/shell-quote": {
+       "version": "1.12.0",
+       "resolved": "https://registry.npmjs.org/shell-quote/-/shell-quote-1.12.0.tgz",
+@@ -4477,6 +5041,15 @@
+         "memory-pager": "^1.0.2"
+       }
+     },
++    "node_modules/statuses": {
++      "version": "2.0.2",
++      "resolved": "https://registry.npmjs.org/statuses/-/statuses-2.0.2.tgz",
++      "integrity": "sha512-DvEy55V3DB7uknRo+4iOGT5fP1slR8wQohVdknigZPMpMstaKJQWhwiYBACJE3Ul2pTnATihhBYnRhZQHGBiRw==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.8"
++      }
++    },
+     "node_modules/streamx": {
+       "version": "2.28.1",
+       "resolved": "https://registry.npmjs.org/streamx/-/streamx-2.28.1.tgz",
+@@ -4661,6 +5234,15 @@
+         "node": ">=8.0"
+       }
+     },
++    "node_modules/toidentifier": {
++      "version": "1.0.1",
++      "resolved": "https://registry.npmjs.org/toidentifier/-/toidentifier-1.0.1.tgz",
++      "integrity": "sha512-o5sSPKEkg/DIQNmH43V0/uerLrpzVedkUh8tGNvaeXpfpuwjKenlSox/2O/BTlZUtEe+JG7s5YhEz608PlAHRA==",
++      "license": "MIT",
++      "engines": {
++        "node": ">=0.6"
++      }
++    },
+     "node_modules/touch": {
+       "version": "3.1.1",
+       "resolved": "https://registry.npmjs.org/touch/-/touch-3.1.1.tgz",
+@@ -4700,6 +5282,49 @@
+       "dev": true,
+       "license": "0BSD"
+     },
++    "node_modules/type-is": {
++      "version": "2.1.0",
++      "resolved": "https://registry.npmjs.org/type-is/-/type-is-2.1.0.tgz",
++      "integrity": "sha512-faYHw0anBbc/kWF3zFTEnxSFOAGUX9GFbOBthvDdLsIlEoWOFOtS0zgCiQYwIskL9iGXZL3kAXD8OoZ4GmMATA==",
++      "license": "MIT",
++      "dependencies": {
++        "content-type": "^2.0.0",
++        "media-typer": "^1.1.0",
++        "mime-types": "^3.0.0"
++      },
++      "engines": {
++        "node": ">= 18"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
++    "node_modules/type-is/node_modules/mime-db": {
++      "version": "1.54.0",
++      "resolved": "https://registry.npmjs.org/mime-db/-/mime-db-1.54.0.tgz",
++      "integrity": "sha512-aU5EJuIN2WDemCcAp2vFBfp/m4EAhWJnUNSSw0ixs7/kXbd6Pg64EmwJkNdFhB8aWt1sH2CTXrLxo/iAGV3oPQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.6"
++      }
++    },
++    "node_modules/type-is/node_modules/mime-types": {
++      "version": "3.0.2",
++      "resolved": "https://registry.npmjs.org/mime-types/-/mime-types-3.0.2.tgz",
++      "integrity": "sha512-Lbgzdk0h4juoQ9fCKXW4by0UJqj+nOOrI9MJ1sSj4nI8aI2eo1qmvQEie4VD1glsS250n15LsWsYtCugiStS5A==",
++      "license": "MIT",
++      "dependencies": {
++        "mime-db": "^1.54.0"
++      },
++      "engines": {
++        "node": ">=18"
++      },
++      "funding": {
++        "type": "opencollective",
++        "url": "https://opencollective.com/express"
++      }
++    },
+     "node_modules/undefsafe": {
+       "version": "2.0.5",
+       "resolved": "https://registry.npmjs.org/undefsafe/-/undefsafe-2.0.5.tgz",
+@@ -4707,6 +5332,15 @@
+       "dev": true,
+       "license": "MIT"
+     },
++    "node_modules/unpipe": {
++      "version": "1.0.0",
++      "resolved": "https://registry.npmjs.org/unpipe/-/unpipe-1.0.0.tgz",
++      "integrity": "sha512-pjy2bYhSsufwWlKwPc+l3cN7+wuJlK6uz0YdJEOlQDbl6jo/YlPi4mb8agUkVC8BF7V8NuzeyPNqRksA3hztKQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.8"
++      }
++    },
+     "node_modules/use-sync-external-store": {
+       "version": "1.7.0",
+       "resolved": "https://registry.npmjs.org/use-sync-external-store/-/use-sync-external-store-1.7.0.tgz",
+@@ -4716,6 +5350,15 @@
+         "react": "^16.8.0 || ^17.0.0 || ^18.0.0 || ^19.0.0"
+       }
+     },
++    "node_modules/vary": {
++      "version": "1.1.2",
++      "resolved": "https://registry.npmjs.org/vary/-/vary-1.1.2.tgz",
++      "integrity": "sha512-BNGbWLfd0eUPabhkXUVm0j8uuvREyTh5ovRa/dyow/BqAbZJyC+5fU+IzQOzmAKzYqYRAISoRhdQr3eIZ/PXqg==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 0.8"
++      }
++    },
+     "node_modules/victory-vendor": {
+       "version": "38.2.0",
+       "resolved": "https://registry.npmjs.org/victory-vendor/-/victory-vendor-38.2.0.tgz",
+@@ -4940,6 +5583,7 @@
+         "cors": "^2.8.6",
+         "dotenv": "^18.0.10",
+         "express": "^5.3.0",
++        "express-rate-limit": "^8.7.6",
+         "helmet": "^9.0.0",
+         "jsonwebtoken": "^9.0.3",
+         "mongoose": "^9.13.4",
+@@ -4951,17 +5595,6 @@
+         "supertest": "^7.3.2"
+       }
+     },
+-    "server/node_modules/accepts": {
+-      "version": "2.0.0",
+-      "license": "MIT",
+-      "dependencies": {
+-        "mime-types": "^3.0.0",
+-        "negotiator": "^1.0.0"
+-      },
+-      "engines": {
+-        "node": ">= 0.6"
+-      }
+-    },
+     "server/node_modules/bcryptjs": {
+       "version": "3.0.3",
+       "license": "BSD-3-Clause",
+@@ -4969,70 +5602,12 @@
+         "bcrypt": "bin/bcrypt"
+       }
+     },
+-    "server/node_modules/body-parser": {
+-      "version": "2.4.0",
+-      "license": "MIT",
+-      "dependencies": {
+-        "bytes": "^3.1.2",
+-        "content-type": "^2.1.0",
+-        "debug": "^4.4.3",
+-        "http-errors": "^2.0.1",
+-        "iconv-lite": "^0.7.3",
+-        "on-finished": "^2.4.1",
+-        "qs": "^6.16.1",
+-        "raw-body": "^3.0.2",
+-        "type-is": "^2.1.0"
+-      },
+-      "engines": {
+-        "node": ">=18"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/buffer-equal-constant-time": {
+-      "version": "1.0.1",
+-      "license": "BSD-3-Clause"
+-    },
+-    "server/node_modules/bytes": {
+-      "version": "3.1.2",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.8"
+-      }
+-    },
+-    "server/node_modules/content-disposition": {
+-      "version": "2.0.1",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">=18"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/content-type": {
+-      "version": "2.1.0",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">=18"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/cookie": {
+-      "version": "0.7.2",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.6"
+-      }
+-    },
+-    "server/node_modules/cors": {
+-      "version": "2.8.6",
++    "server/node_modules/buffer-equal-constant-time": {
++      "version": "1.0.1",
++      "license": "BSD-3-Clause"
++    },
++    "server/node_modules/cors": {
++      "version": "2.8.6",
+       "license": "MIT",
+       "dependencies": {
+         "object-assign": "^4",
+@@ -5046,13 +5621,6 @@
+         "url": "https://opencollective.com/express"
+       }
+     },
+-    "server/node_modules/depd": {
+-      "version": "2.0.0",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.8"
+-      }
+-    },
+     "server/node_modules/dotenv": {
+       "version": "18.0.10",
+       "license": "BSD-2-Clause",
+@@ -5073,106 +5641,6 @@
+         "safe-buffer": "^5.0.1"
+       }
+     },
+-    "server/node_modules/ee-first": {
+-      "version": "1.1.1",
+-      "license": "MIT"
+-    },
+-    "server/node_modules/encodeurl": {
+-      "version": "2.0.3",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.8"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/escape-html": {
+-      "version": "1.0.3",
+-      "license": "MIT"
+-    },
+-    "server/node_modules/etag": {
+-      "version": "1.8.1",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.6"
+-      }
+-    },
+-    "server/node_modules/express": {
+-      "version": "5.3.0",
+-      "license": "MIT",
+-      "dependencies": {
+-        "accepts": "^2.0.0",
+-        "body-parser": "^2.3.0",
+-        "content-disposition": "^2.0.1",
+-        "content-type": "^2.0.0",
+-        "cookie": "^0.7.1",
+-        "cookie-signature": "^1.2.1",
+-        "debug": "^4.4.0",
+-        "depd": "^2.0.0",
+-        "encodeurl": "^2.0.0",
+-        "escape-html": "^1.0.3",
+-        "etag": "^1.8.1",
+-        "finalhandler": "^2.1.0",
+-        "fresh": "^2.0.0",
+-        "http-errors": "^2.0.0",
+-        "merge-descriptors": "^2.0.0",
+-        "mime-types": "^3.0.0",
+-        "on-finished": "^2.4.1",
+-        "once": "^1.4.0",
+-        "parseurl": "^1.3.3",
+-        "proxy-addr": "^2.0.8",
+-        "qs": "^6.16.0",
+-        "range-parser": "^1.2.1",
+-        "router": "^2.2.0",
+-        "send": "^1.1.0",
+-        "serve-static": "^2.2.0",
+-        "statuses": "^2.0.1",
+-        "type-is": "^2.1.0",
+-        "vary": "^1.1.2"
+-      },
+-      "engines": {
+-        "node": ">= 18"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/finalhandler": {
+-      "version": "2.1.1",
+-      "license": "MIT",
+-      "dependencies": {
+-        "debug": "^4.4.0",
+-        "encodeurl": "^2.0.0",
+-        "escape-html": "^1.0.3",
+-        "on-finished": "^2.4.1",
+-        "parseurl": "^1.3.3",
+-        "statuses": "^2.0.1"
+-      },
+-      "engines": {
+-        "node": ">= 18.0.0"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/forwarded": {
+-      "version": "0.2.0",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.6"
+-      }
+-    },
+-    "server/node_modules/fresh": {
+-      "version": "2.0.0",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.8"
+-      }
+-    },
+     "server/node_modules/helmet": {
+       "version": "9.0.0",
+       "license": "MIT",
+@@ -5183,53 +5651,6 @@
+         "url": "https://github.com/sponsors/EvanHahn"
+       }
+     },
+-    "server/node_modules/http-errors": {
+-      "version": "2.0.1",
+-      "license": "MIT",
+-      "dependencies": {
+-        "depd": "~2.0.0",
+-        "inherits": "~2.0.4",
+-        "setprototypeof": "~1.2.0",
+-        "statuses": "~2.0.2",
+-        "toidentifier": "~1.0.1"
+-      },
+-      "engines": {
+-        "node": ">= 0.8"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/iconv-lite": {
+-      "version": "0.7.3",
+-      "license": "MIT",
+-      "dependencies": {
+-        "safer-buffer": ">= 2.1.2 < 3.0.0"
+-      },
+-      "engines": {
+-        "node": ">=0.10.0"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/inherits": {
+-      "version": "2.0.4",
+-      "license": "ISC"
+-    },
+-    "server/node_modules/ipaddr.js": {
+-      "version": "1.9.1",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.10"
+-      }
+-    },
+-    "server/node_modules/is-promise": {
+-      "version": "4.0.0",
+-      "license": "MIT"
+-    },
+     "server/node_modules/jsonwebtoken": {
+       "version": "9.0.3",
+       "license": "MIT",
+@@ -5302,48 +5723,6 @@
+       "version": "4.1.1",
+       "license": "MIT"
+     },
+-    "server/node_modules/media-typer": {
+-      "version": "1.1.1",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.8"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/merge-descriptors": {
+-      "version": "2.0.0",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">=18"
+-      },
+-      "funding": {
+-        "url": "https://github.com/sponsors/sindresorhus"
+-      }
+-    },
+-    "server/node_modules/mime-db": {
+-      "version": "1.54.0",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.6"
+-      }
+-    },
+-    "server/node_modules/mime-types": {
+-      "version": "3.0.2",
+-      "license": "MIT",
+-      "dependencies": {
+-        "mime-db": "^1.54.0"
+-      },
+-      "engines": {
+-        "node": ">=18"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+     "server/node_modules/mongodb": {
+       "version": "7.9.1",
+       "license": "Apache-2.0",
+@@ -5422,20 +5801,6 @@
+         "node": ">=20.19.0"
+       }
+     },
+-    "server/node_modules/negotiator": {
+-      "version": "1.1.0",
+-      "license": "MIT",
+-      "dependencies": {
+-        "content-type": "^2.1.0"
+-      },
+-      "engines": {
+-        "node": ">=18"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+     "server/node_modules/object-assign": {
+       "version": "4.1.1",
+       "license": "MIT",
+@@ -5443,92 +5808,6 @@
+         "node": ">=0.10.0"
+       }
+     },
+-    "server/node_modules/on-finished": {
+-      "version": "2.4.2",
+-      "license": "MIT",
+-      "dependencies": {
+-        "ee-first": "1.1.1"
+-      },
+-      "engines": {
+-        "node": ">= 0.8"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/parseurl": {
+-      "version": "1.3.3",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.8"
+-      }
+-    },
+-    "server/node_modules/path-to-regexp": {
+-      "version": "8.4.2",
+-      "license": "MIT",
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/proxy-addr": {
+-      "version": "2.0.8",
+-      "license": "MIT",
+-      "dependencies": {
+-        "forwarded": "0.2.0",
+-        "ipaddr.js": "1.9.1"
+-      },
+-      "engines": {
+-        "node": ">= 0.10"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/range-parser": {
+-      "version": "1.3.0",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.6"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/raw-body": {
+-      "version": "3.0.2",
+-      "license": "MIT",
+-      "dependencies": {
+-        "bytes": "~3.1.2",
+-        "http-errors": "~2.0.1",
+-        "iconv-lite": "~0.7.0",
+-        "unpipe": "~1.0.0"
+-      },
+-      "engines": {
+-        "node": ">= 0.10"
+-      }
+-    },
+-    "server/node_modules/router": {
+-      "version": "2.3.0",
+-      "license": "MIT",
+-      "dependencies": {
+-        "debug": "^4.4.0",
+-        "depd": "^2.0.0",
+-        "is-promise": "^4.0.0",
+-        "parseurl": "^1.3.3",
+-        "path-to-regexp": "^8.0.0"
+-      },
+-      "engines": {
+-        "node": ">= 18"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+     "server/node_modules/safe-buffer": {
+       "version": "5.2.1",
+       "funding": [
+@@ -5547,103 +5826,10 @@
+       ],
+       "license": "MIT"
+     },
+-    "server/node_modules/safer-buffer": {
+-      "version": "2.1.2",
+-      "license": "MIT"
+-    },
+-    "server/node_modules/send": {
+-      "version": "1.2.1",
+-      "license": "MIT",
+-      "dependencies": {
+-        "debug": "^4.4.3",
+-        "encodeurl": "^2.0.0",
+-        "escape-html": "^1.0.3",
+-        "etag": "^1.8.1",
+-        "fresh": "^2.0.0",
+-        "http-errors": "^2.0.1",
+-        "mime-types": "^3.0.2",
+-        "ms": "^2.1.3",
+-        "on-finished": "^2.4.1",
+-        "range-parser": "^1.2.1",
+-        "statuses": "^2.0.2"
+-      },
+-      "engines": {
+-        "node": ">= 18"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/serve-static": {
+-      "version": "2.2.1",
+-      "license": "MIT",
+-      "dependencies": {
+-        "encodeurl": "^2.0.0",
+-        "escape-html": "^1.0.3",
+-        "parseurl": "^1.3.3",
+-        "send": "^1.2.0"
+-      },
+-      "engines": {
+-        "node": ">= 18"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/setprototypeof": {
+-      "version": "1.2.0",
+-      "license": "ISC"
+-    },
+     "server/node_modules/sift": {
+       "version": "17.1.4",
+       "license": "MIT"
+     },
+-    "server/node_modules/statuses": {
+-      "version": "2.0.2",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.8"
+-      }
+-    },
+-    "server/node_modules/toidentifier": {
+-      "version": "1.0.1",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">=0.6"
+-      }
+-    },
+-    "server/node_modules/type-is": {
+-      "version": "2.1.0",
+-      "license": "MIT",
+-      "dependencies": {
+-        "content-type": "^2.0.0",
+-        "media-typer": "^1.1.0",
+-        "mime-types": "^3.0.0"
+-      },
+-      "engines": {
+-        "node": ">= 18"
+-      },
+-      "funding": {
+-        "type": "opencollective",
+-        "url": "https://opencollective.com/express"
+-      }
+-    },
+-    "server/node_modules/unpipe": {
+-      "version": "1.0.0",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.8"
+-      }
+-    },
+-    "server/node_modules/vary": {
+-      "version": "1.1.2",
+-      "license": "MIT",
+-      "engines": {
+-        "node": ">= 0.8"
+-      }
+-    },
+     "server/node_modules/zod": {
+       "version": "4.6.7",
+       "license": "MIT",
+diff --git a/server/package-lock.json b/server/package-lock.json
+index 1ab1620..50348aa 100644
+--- a/server/package-lock.json
++++ b/server/package-lock.json
+@@ -13,6 +13,7 @@
+         "cors": "^2.8.6",
+         "dotenv": "^18.0.10",
+         "express": "^5.3.0",
++        "express-rate-limit": "^8.7.6",
+         "helmet": "^9.0.0",
+         "jsonwebtoken": "^9.0.3",
+         "mongoose": "^9.13.4",
+@@ -739,6 +740,25 @@
+         "url": "https://opencollective.com/express"
+       }
+     },
++    "node_modules/express-rate-limit": {
++      "version": "8.7.6",
++      "resolved": "https://registry.npmjs.org/express-rate-limit/-/express-rate-limit-8.7.6.tgz",
++      "integrity": "sha512-dJhOEVq65pkGdDvM1sw/w8FbZTC+zvbfK53sW/7wXLnIaNw6p9lD9R5jz87T1XAyOKrxU8ICDlibW9VvlZ9p4Q==",
++      "license": "MIT",
++      "dependencies": {
++        "debug": "^4.4.3",
++        "ip-address": "^10.2.0"
++      },
++      "engines": {
++        "node": ">= 16"
++      },
++      "funding": {
++        "url": "https://github.com/sponsors/express-rate-limit"
++      },
++      "peerDependencies": {
++        "express": ">= 4.11"
++      }
++    },
+     "node_modules/fast-fifo": {
+       "version": "1.3.2",
+       "resolved": "https://registry.npmjs.org/fast-fifo/-/fast-fifo-1.3.2.tgz",
+@@ -1127,6 +1147,15 @@
+       "integrity": "sha512-k/vGaX4/Yla3WzyMCvTQOXYeIHvqOKtnqBduzTHpzpQZzAskKMhZ2K+EnBiSM9zGSoIFeMpXKxa4dYeZIQqewQ==",
+       "license": "ISC"
+     },
++    "node_modules/ip-address": {
++      "version": "10.7.7",
++      "resolved": "https://registry.npmjs.org/ip-address/-/ip-address-10.7.7.tgz",
++      "integrity": "sha512-He15rAs4jip5AEAz7XM9L+S6Y8LBMIDj6YewbYuJfmDnOCKWb+3TLOGnHFBTAIW7wpm5ohtZ+Xyo5PEaG+O2vQ==",
++      "license": "MIT",
++      "engines": {
++        "node": ">= 12"
++      }
++    },
+     "node_modules/ipaddr.js": {
+       "version": "1.9.1",
+       "resolved": "https://registry.npmjs.org/ipaddr.js/-/ipaddr.js-1.9.1.tgz",
+diff --git a/server/package.json b/server/package.json
+index 4f314eb..7a7fc5d 100644
+--- a/server/package.json
++++ b/server/package.json
+@@ -18,6 +18,7 @@
+     "cors": "^2.8.6",
+     "dotenv": "^18.0.10",
+     "express": "^5.3.0",
++    "express-rate-limit": "^8.7.6",
+     "helmet": "^9.0.0",
+     "jsonwebtoken": "^9.0.3",
+     "mongoose": "^9.13.4",
+diff --git a/server/scripts/phase4-integration.mjs b/server/scripts/phase4-integration.mjs
+index b91d649..c964bcf 100644
+--- a/server/scripts/phase4-integration.mjs
++++ b/server/scripts/phase4-integration.mjs
+@@ -138,7 +138,10 @@ async function connectBrowser(browser, profilePath, clientOrigin) {
+           const { result, exceptionDetails } = await command('Runtime.evaluate', {
+             expression, awaitPromise, returnByValue: true, uniqueContextId: defaultContext,
+           })
+-          if (exceptionDetails) throw new Error(`Browser expression failed (${exceptionDetails.text}).`)
++          if (exceptionDetails) {
++            const detail = exceptionDetails.exception?.description || exceptionDetails.text
++            throw new Error(`Browser expression failed (${detail}).`)
++          }
+           return result.value
+         } catch (error) {
+           if (!/uniqueContextId not found/i.test(error.message) || attempt === 19) throw error
+@@ -176,11 +179,21 @@ function browserActions(page) {
+         throw error
+       }
+     },
+-    click: (label) => evaluate((text) => {
+-      const control = [...document.querySelectorAll('button, a')].find((item) => item.textContent.trim() === text)
+-      if (!control) throw new Error('Control unavailable')
+-      control.click()
+-    }, label),
++    click: async (label) => waitFor(`browser control ${label}`, async () => {
++      if (!page.hasContext()) return false
++      try {
++        return await evaluate((text) => {
++          const control = [...document.querySelectorAll('button, a')]
++            .find((item) => item.textContent.trim() === text)
++          if (!control) return false
++          control.click()
++          return true
++        }, label)
++      } catch (error) {
++        if (/Cannot find .*context|Execution context was destroyed|uniqueContextId not found/i.test(error.message)) return false
++        throw error
++      }
++    }),
+     fill: (selector, value) => evaluate((inputSelector, text) => {
+       const input = document.querySelector(inputSelector)
+       if (!input) throw new Error('Input unavailable')
+@@ -201,12 +214,21 @@ function browserActions(page) {
+       control.dispatchEvent(new Event('input', { bubbles: true }))
+       control.dispatchEvent(new Event('change', { bubbles: true }))
+     }, labelText, value, inForm),
+-    clickAria: (label) => evaluate((text) => {
+-      const control = [...document.querySelectorAll('button[aria-label]')]
+-        .find((item) => item.getAttribute('aria-label') === text)
+-      if (!control) throw new Error(`Accessible control unavailable: ${text}`)
+-      control.click()
+-    }, label),
++    clickAria: async (label) => waitFor(`accessible browser control ${label}`, async () => {
++      if (!page.hasContext()) return false
++      try {
++        return await evaluate((text) => {
++          const control = [...document.querySelectorAll('button[aria-label]')]
++            .find((item) => item.getAttribute('aria-label') === text)
++          if (!control) return false
++          control.click()
++          return true
++        }, label)
++      } catch (error) {
++        if (/Cannot find .*context|Execution context was destroyed|uniqueContextId not found/i.test(error.message)) return false
++        throw error
++      }
++    }),
+     acceptConfirmations: () => evaluate(() => { window.confirm = () => true }),
+   }
+ }
+@@ -224,9 +246,16 @@ async function apiRequest(apiOrigin, path, token, { method = 'GET', body } = {})
+   return { response, data: await response.json() }
+ }
+ 
+-async function createTransactionInBrowser(ui, transaction) {
++async function createTransactionInBrowser(ui, transaction, { checkValidation = false, doubleSubmit = false } = {}) {
+   await ui.click('Add transaction')
+   await waitFor('the transaction form', () => ui.evaluate(() => Boolean(document.querySelector('form label'))))
++  if (checkValidation) {
++    await ui.click('Save')
++    await ui.waitText('Enter a transaction title.')
++    await ui.fillLabel('Title', transaction.title, true)
++    await ui.click('Save')
++    await ui.waitText('Enter a positive amount with at most two decimal places.')
++  }
+   for (const [label, value] of Object.entries({
+     Title: transaction.title,
+     'Amount (₹)': transaction.amount,
+@@ -236,7 +265,14 @@ async function createTransactionInBrowser(ui, transaction) {
+   })) {
+     await ui.fillLabel(label, value, true)
+   }
+-  await ui.click('Save')
++  if (doubleSubmit) {
++    await ui.evaluate(() => {
++      document.querySelector('form').requestSubmit()
++      document.querySelector('form').requestSubmit()
++    })
++  } else {
++    await ui.click('Save')
++  }
+   await ui.waitText(transaction.title)
+ }
+ 
+@@ -253,7 +289,7 @@ async function verifyTransactions(page, database, apiOrigin, ownerId, token) {
+     type: 'income',
+     category: 'Salary',
+     date: today,
+-  })
++  }, { checkValidation: true, doubleSubmit: true })
+   await createTransactionInBrowser(ui, {
+     title: 'Phase4 groceries',
+     amount: '250.50',
+@@ -270,6 +306,9 @@ async function verifyTransactions(page, database, apiOrigin, ownerId, token) {
+   })
+   assert.equal(income?.type, 'income')
+   assert.equal(income?.amountPaise, 120_000)
++  assert.equal(await database.collection('transactions').countDocuments({
++    userId, title: 'Phase4 salary',
++  }), 1, 'Rapid duplicate form submissions must create only one transaction')
+   assert.equal(expense?.type, 'expense')
+   assert.equal(expense?.category, 'groceries')
+   assert.equal(expense?.amountPaise, 25_050)
+@@ -348,6 +387,8 @@ async function verifyBudgets(page, database, ownerId) {
+   await ui.click('Budgets')
+   await ui.waitText('Budgets')
+   await ui.click('Add budget')
++  await ui.click('Save')
++  await ui.waitText('Enter a category.')
+   await ui.fillLabel('Category', 'Groceries', true)
+   await ui.fillLabel('Monthly limit (₹)', '500.00', true)
+   await ui.click('Save')
+@@ -373,6 +414,25 @@ async function verifyBudgets(page, database, ownerId) {
+   const updated = await database.collection('budgets').findOne({ _id: budget._id, userId })
+   assert.equal(updated.limitPaise, 60_000)
+ 
++  const overflowExpenseIds = ['Phase5 budget overflow one', 'Phase5 budget overflow two']
++  await database.collection('transactions').insertMany([
++    {
++      userId, title: overflowExpenseIds[0], amountPaise: Number.MAX_SAFE_INTEGER,
++      type: 'expense', category: 'groceries', transactionDate: now, createdAt: now, updatedAt: now,
++    },
++    {
++      userId, title: overflowExpenseIds[1], amountPaise: 1,
++      type: 'expense', category: 'groceries', transactionDate: now, createdAt: now, updatedAt: now,
++    },
++  ])
++  await page.command('Page.reload', { ignoreCache: true })
++  await ui.waitText('Budget totals exceed the safe integer range and cannot be displayed.')
++  const overflowText = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
++  assert.doesNotMatch(overflowText, /Actual\s+₹0\.00/)
++  await database.collection('transactions').deleteMany({ userId, title: { $in: overflowExpenseIds } })
++  await page.command('Page.reload', { ignoreCache: true })
++  await ui.waitText('Limit ₹600.00')
++
+   await ui.acceptConfirmations()
+   await ui.clickAria('Delete groceries budget')
+   await ui.waitText('No budgets for')
+@@ -396,6 +456,7 @@ async function verifyDashboard(page, database, apiOrigin, ownerId, token) {
+     { title: 'Phase4 dashboard income', amountPaise: 150_000, type: 'income', category: 'salary' },
+     { title: 'Phase4 dashboard food', amountPaise: 40_000, type: 'expense', category: 'food' },
+     { title: 'Phase4 dashboard transport', amountPaise: 10_000, type: 'expense', category: 'transport' },
++    { title: 'Phase4 dashboard reserved category', amountPaise: 1, type: 'expense', category: 'constructor' },
+   ]
+   for (const fixture of fixtures) {
+     const { response } = await apiRequest(apiOrigin, '/transactions', token, {
+@@ -420,13 +481,14 @@ async function verifyDashboard(page, database, apiOrigin, ownerId, token) {
+     await ui.waitText('Budget utilisation')
+     const content = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
+     assert.match(content, /Income\s+₹1,500\.00/)
+-    assert.match(content, /Expenses\s+₹500\.00/)
+-    assert.match(content, /Net balance\s+₹1,000\.00/)
++    assert.match(content, /Expenses\s+₹500\.01/)
++    assert.match(content, /Net balance\s+₹999\.99/)
+     assert.match(content, /Budget utilisation\s+40%/)
+     const categoryBreakdown = await ui.evaluate(() =>
+       document.querySelector('[aria-label="Category spending breakdown"]')?.textContent || '')
+     assert.match(categoryBreakdown, /food: ₹400\.00/)
+     assert.match(categoryBreakdown, /transport: ₹100\.00/)
++    assert.match(categoryBreakdown, /constructor: ₹0\.01/)
+     assert.match(content, /₹400\.00 \/ ₹1,000\.00/)
+   }
+ 
+@@ -434,7 +496,7 @@ async function verifyDashboard(page, database, apiOrigin, ownerId, token) {
+   await verifyVisibleDashboard()
+   await page.command('Page.reload', { ignoreCache: true })
+   await verifyVisibleDashboard()
+-  console.log('Dashboard: persisted fixtures produced income ₹1,500.00, expenses ₹500.00, net ₹1,000.00, food ₹400.00, transport ₹100.00, and 40% food-budget utilisation before and after reload.')
++  console.log('Dashboard: persisted fixtures produced income ₹1,500.00, expenses ₹500.01, net ₹999.99, food ₹400.00, transport ₹100.00, constructor ₹0.01, and 40% food-budget utilisation before and after reload.')
+ 
+   await database.collection('budgets').updateOne(
+     { userId, category: 'food', month, year },
+@@ -468,7 +530,25 @@ async function verifyDashboard(page, database, apiOrigin, ownerId, token) {
+   await ui.waitText('Dashboard totals exceed the safe integer range and cannot be displayed.')
+   const summaryOverflowContent = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
+   assert.doesNotMatch(summaryOverflowContent, /Net balance|Budget utilisation|₹1,500\.00/)
+-  console.log('Dashboard overflow: allocation and overall expense overflows both showed an explicit error and withheld the financial summary.')
++
++  await ui.click('Transactions')
++  await ui.waitText('Transactions')
++  await ui.evaluate(async () => {
++    const { api } = await import('/src/api/client.js')
++    window.__expenseIqOriginalAdapter = api.defaults.adapter
++    api.defaults.adapter = (config) =>
++      Promise.reject(Object.assign(new Error('Simulated network failure'), { config }))
++  })
++  await ui.click('Dashboard')
++  await ui.waitText('Unable to load dashboard data.')
++  const failureContent = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
++  assert.doesNotMatch(failureContent, /Net balance|Budget utilisation|₹1,500\.00/)
++  await ui.evaluate(async () => {
++    const { api } = await import('/src/api/client.js')
++    api.defaults.adapter = window.__expenseIqOriginalAdapter
++    delete window.__expenseIqOriginalAdapter
++  })
++  console.log('Dashboard: allocation and overall expense overflows withheld all totals; simulated API failure showed an error without stale financial summaries.')
+ }
+ 
+ async function verifyAuthorisation(database, apiOrigin, ownerId, ownerToken) {
+@@ -545,6 +625,46 @@ async function verifyAuthorisation(database, apiOrigin, ownerId, ownerToken) {
+   console.log('Authorisation: two users were isolated; User A received 404 for User B transaction/budget read, update, and delete attempts; B records remained unchanged and absent from A lists.')
+ }
+ 
++async function verifyAuthRateLimiting(database, apiOrigin) {
++  let blocked
++  for (let attempt = 0; attempt < 8; attempt += 1) {
++    const response = await fetch(`${apiOrigin}/api/auth/login`, {
++      method: 'POST',
++      headers: { 'Content-Type': 'application/json' },
++      body: JSON.stringify({ email: 'owner@example.test', password: 'wrong-password' }),
++      signal: AbortSignal.timeout(5000),
++    })
++    const data = await response.json()
++    if (response.status === 429) {
++      blocked = data
++      break
++    }
++    assert.equal(response.status, 401)
++  }
++  assert.equal(blocked?.error?.code, 'RATE_LIMITED')
++
++  let registrationBlocked
++  for (let attempt = 0; attempt < 7; attempt += 1) {
++    const response = await fetch(`${apiOrigin}/api/auth/register`, {
++      method: 'POST',
++      headers: { 'Content-Type': 'application/json' },
++      body: JSON.stringify({ email: 'registration-throttle@example.test' }),
++      signal: AbortSignal.timeout(5000),
++    })
++    const data = await response.json()
++    if (response.status === 429) {
++      registrationBlocked = data
++      break
++    }
++    assert.equal(response.status, 400)
++  }
++  assert.equal(registrationBlocked?.error?.code, 'RATE_LIMITED')
++  assert.equal(await database.collection('users').countDocuments({
++    email: 'registration-throttle@example.test',
++  }), 0)
++  console.log('Authentication throttling: repeated normalized-account login failures and registration requests were limited with HTTP 429.')
++}
++
+ async function verifyAuthentication(page, database, apiOrigin, jwtSecret) {
+   const ui = browserActions(page)
+   const email = 'owner@example.test'
+@@ -570,6 +690,9 @@ async function verifyAuthentication(page, database, apiOrigin, jwtSecret) {
+ 
+   await ui.click('Create an account')
+   await ui.waitText('Create your account')
++  await ui.click('Create account')
++  await ui.waitText('Name must be at least 2 characters.')
++  assert.equal(await database.collection('users').countDocuments(), 0)
+   await ui.fill('#name', 'Phase Four Owner')
+   await fillCredentials('OWNER@example.test', password)
+   await ui.evaluate(() => {
+@@ -577,6 +700,13 @@ async function verifyAuthentication(page, database, apiOrigin, jwtSecret) {
+     document.querySelector('form').requestSubmit()
+   })
+   await ui.waitText('Dashboard')
++  await ui.waitText('No transactions this month')
++  const emptyDashboard = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
++  assert.match(emptyDashboard, /Income\s+₹0\.00/)
++  assert.match(emptyDashboard, /Expenses\s+₹0\.00/)
++  assert.match(emptyDashboard, /Net balance\s+₹0\.00/)
++  assert.match(emptyDashboard, /Budget utilisation\s+No budget/)
++  assert.match(emptyDashboard, /No budgets this month/)
+   const user = await database.collection('users').findOne({ email })
+   assert.ok(user?._id, 'Browser registration must persist a normalized user')
+   assert.match(user.passwordHash, /^\$2[aby]\$/)
+@@ -637,7 +767,7 @@ async function verifyAuthentication(page, database, apiOrigin, jwtSecret) {
+     sessionStorage.setItem('expenseiq_token', current)
+     return preserved
+   }), true, 'A late 401 for an old token must preserve a replacement session')
+-  console.log('Auth: browser registration, duplicate and bad-password messages, login, profile restore, logout, expired/invalid token cleanup, and stale 401 protection passed. MongoDB persisted one normalized owner with a bcrypt hash.')
++  console.log('Auth/dashboard empty state: registration, duplicate and bad-password messages, login, profile restore, logout, expired/invalid token cleanup, stale 401 protection, and zero-value dashboard state passed. MongoDB persisted one normalized owner with a bcrypt hash.')
+   return { ownerId: String(user._id), token }
+ }
+ 
+@@ -724,6 +854,7 @@ async function run() {
+     await verifyBudgets(page, database, owner.ownerId)
+     await verifyDashboard(page, database, apiOrigin, owner.ownerId, owner.token)
+     await verifyAuthorisation(database, apiOrigin, owner.ownerId, owner.token)
++    await verifyAuthRateLimiting(database, apiOrigin)
+   } finally {
+     page?.close()
+     const stopped = await Promise.allSettled([
+diff --git a/server/src/routes/auth.routes.js b/server/src/routes/auth.routes.js
+index 2702518..2276e40 100644
+--- a/server/src/routes/auth.routes.js
++++ b/server/src/routes/auth.routes.js
+@@ -1,13 +1,16 @@
+ import { Router } from 'express'
+ import { getProfile, login, register } from '../controllers/auth.controller.js'
+ import requireAuth from '../middleware/auth.middleware.js'
++import { createAuthRateLimiters } from '../middleware/auth-rate-limit.middleware.js'
+ import validateRequest from '../middleware/validate.middleware.js'
+ import { loginSchema, registerSchema } from '../validators/auth.schemas.js'
+ 
+ const router = Router()
++const registrationRateLimiters = createAuthRateLimiters()
++const loginRateLimiters = createAuthRateLimiters({ skipSuccessfulRequests: true })
+ 
+-router.post('/register', validateRequest({ body: registerSchema }), register)
+-router.post('/login', validateRequest({ body: loginSchema }), login)
++router.post('/register', registrationRateLimiters, validateRequest({ body: registerSchema }), register)
++router.post('/login', loginRateLimiters, validateRequest({ body: loginSchema }), login)
+ router.get('/me', requireAuth, getProfile)
+ 
+ export default router
+diff --git a/server/test/api.test.js b/server/test/api.test.js
+index 3c289bf..c9b2741 100644
+--- a/server/test/api.test.js
++++ b/server/test/api.test.js
+@@ -1,6 +1,7 @@
+ import 'dotenv/config'
+ import assert from 'node:assert/strict'
+ import bcrypt from 'bcryptjs'
++import express from 'express'
+ import { randomBytes } from 'node:crypto'
+ import { spawn } from 'node:child_process'
+ import { once } from 'node:events'
+@@ -11,6 +12,7 @@ import { setTimeout as delay } from 'node:timers/promises'
+ import { fileURLToPath } from 'node:url'
+ import { MongoMemoryServer } from 'mongodb-memory-server'
+ import request from 'supertest'
++import { createAuthRateLimiters } from '../src/middleware/auth-rate-limit.middleware.js'
+ 
+ process.env.JWT_SECRET = randomBytes(64).toString('hex')
+ process.env.JWT_EXPIRES_IN = '1h'
+@@ -141,6 +143,40 @@ test('server connects to MongoDB before listening and serves health', async () =
+   }
+ })
+ 
++test('server fails closed when MongoDB is unavailable', async () => {
++  const port = await getAvailablePort()
++  const serverDirectory = fileURLToPath(new URL('..', import.meta.url))
++  const uri = 'mongodb://127.0.0.1:1/expenseiq_unavailable_test'
++  const child = spawn(process.execPath, ['src/server.js'], {
++    cwd: serverDirectory,
++    env: {
++      ...process.env,
++      PORT: String(port),
++      NODE_ENV: 'test',
++      MONGODB_URI: uri,
++      JWT_SECRET: process.env.JWT_SECRET,
++      JWT_EXPIRES_IN: process.env.JWT_EXPIRES_IN,
++      CLIENT_URL: process.env.CLIENT_URL,
++    },
++    stdio: ['ignore', 'pipe', 'pipe'],
++  })
++  const output = []
++  child.stdout.on('data', (chunk) => output.push(chunk.toString()))
++  child.stderr.on('data', (chunk) => output.push(chunk.toString()))
++  const exited = once(child, 'exit')
++  const result = await Promise.race([exited, delay(15_000).then(() => null)])
++
++  if (result === null) {
++    child.kill('SIGKILL')
++    await exited
++    assert.fail('Server did not exit after MongoDB connection failure.')
++  }
++
++  assert.equal(result[0], 1)
++  assert.match(output.join(''), /MongoDB connection or index initialization failed/)
++  assert.equal(output.join('').includes(uri), false)
++})
++
+ test('server rejects an unsafe JWT secret before accepting requests', async () => {
+   const port = await getAvailablePort()
+   const serverDirectory = fileURLToPath(new URL('..', import.meta.url))
+@@ -260,6 +296,39 @@ test('login returns a token and invalid credentials use a generic response', asy
+   assert.equal(invalid.body.error.message, unknown.body.error.message)
+ })
+ 
++test('authentication rate limits account/source attempts with a retry response', async () => {
++  const accountApp = express()
++  accountApp.use(express.json())
++  accountApp.post(
++    '/auth',
++    createAuthRateLimiters({ ipLimit: 100, accountLimit: 2, windowMs: 60_000 }),
++    (_req, res) => res.status(401).json({ success: false }),
++  )
++
++  const attempt = (email) => request(accountApp).post('/auth').send({ email })
++  assert.equal((await attempt('OWNER@example.test')).status, 401)
++  assert.equal((await attempt('owner@example.test')).status, 401)
++  const accountBlocked = await attempt('owner@example.test')
++  assert.equal(accountBlocked.status, 429)
++  assert.equal(accountBlocked.body.error.code, 'RATE_LIMITED')
++  assert.ok(Number(accountBlocked.headers['retry-after']) > 0)
++
++  const ipApp = express()
++  ipApp.use(express.json())
++  ipApp.post(
++    '/auth',
++    createAuthRateLimiters({ ipLimit: 2, accountLimit: 100, windowMs: 60_000 }),
++    (_req, res) => res.status(401).json({ success: false }),
++  )
++  const ipAttempt = (email) => request(ipApp).post('/auth').send({ email })
++  assert.equal((await ipAttempt('first@example.test')).status, 401)
++  assert.equal((await ipAttempt('second@example.test')).status, 401)
++  const ipBlocked = await ipAttempt('third@example.test')
++  assert.equal(ipBlocked.status, 429)
++  assert.equal(ipBlocked.body.error.code, 'RATE_LIMITED')
++  assert.ok(Number(ipBlocked.headers['retry-after']) > 0)
++})
++
+ test('profile requires a valid unexpired token and returns the safe user', async () => {
+   const { user, token } = await createAuthenticatedUser('profile@example.test')
+   const profile = await request(app).get('/api/auth/me').set(auth(token))
+@@ -410,6 +479,46 @@ test('transaction CRUD, filters, pagination, validation, and ownership are enfor
+   )
+ })
+ 
++test('transaction API rejects malformed fields, queries, and unsafe amounts', async () => {
++  const owner = await createAuthenticatedUser('transaction-validation@example.test')
++  const valid = {
++    title: 'Boundary amount',
++    amountPaise: 1,
++    type: 'expense',
++    category: 'food',
++    transactionDate: '2026-03-10T12:00:00.000Z',
++  }
++  const create = (overrides = {}) =>
++    request(app)
++      .post('/api/transactions')
++      .set(auth(owner.token))
++      .send({ ...valid, ...overrides })
++
++  for (const amountPaise of [0, -1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
++    assert.equal((await create({ amountPaise })).status, 400)
++  }
++  assert.equal((await create({ type: 'transfer' })).status, 400)
++  assert.equal((await create({ transactionDate: 'not-a-date' })).status, 400)
++  assert.equal((await create({ title: '' })).status, 400)
++  assert.equal((await create({ $where: 'this.type === "income"' })).status, 400)
++  assert.equal(
++    (await request(app)
++      .get('/api/transactions?type%5B%24ne%5D=expense')
++      .set(auth(owner.token))).status,
++    400,
++  )
++  assert.equal(
++    (await request(app)
++      .get('/api/transactions?page=not-a-number')
++      .set(auth(owner.token))).status,
++    400,
++  )
++
++  const boundary = await create({ amountPaise: Number.MAX_SAFE_INTEGER })
++  assert.equal(boundary.status, 201)
++  assert.equal(boundary.body.data.transaction.amountPaise, Number.MAX_SAFE_INTEGER)
++})
++
+ test('budgets support owned CRUD, normalized uniqueness, and validation', async () => {
+   const owner = await createAuthenticatedUser('budget-owner@example.test')
+   const other = await createAuthenticatedUser('budget-other@example.test')
+@@ -428,6 +537,11 @@ test('budgets support owned CRUD, normalized uniqueness, and validation', async
+ 
+   const duplicate = await create({ category: ' FOOD ' })
+   assert.equal(duplicate.status, 409)
++  for (const limitPaise of [-1, 1.5, Number.MAX_SAFE_INTEGER + 1]) {
++    assert.equal((await create({ category: 'Transport', limitPaise })).status, 400)
++  }
++  assert.equal((await create({ category: '' })).status, 400)
++  assert.equal((await create({ year: 2101 })).status, 400)
+ 
+   const listed = await request(app)
+     .get('/api/budgets?month=3&year=2026')

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { Edit3, Plus, Trash2 } from 'lucide-react'
 import { createTransaction, deleteTransaction, listTransactions, updateTransaction } from '../api/transactions'
 import { Alert, Loading } from '../components/Feedback'
@@ -27,6 +27,7 @@ export default function Transactions() {
   const [form, setForm] = useState(emptyForm)
   const [formError, setFormError] = useState('')
   const [pending, setPending] = useState(false)
+  const submitting = useRef(false)
 
   useEffect(() => {
     let ignore = false
@@ -77,11 +78,13 @@ export default function Transactions() {
 
   const submit = async (event) => {
     event.preventDefault()
+    if (submitting.current) return
     setFormError('')
     const amountPaise = rupeesToPaise(form.amountRupees)
     if (!form.title.trim()) return setFormError('Enter a transaction title.')
     if (!amountPaise) return setFormError('Enter a positive amount with at most two decimal places.')
     if (!form.category.trim()) return setFormError('Enter a category.')
+    submitting.current = true
     setPending(true)
     try {
       const payload = {
@@ -100,6 +103,7 @@ export default function Transactions() {
     } catch (requestError) {
       setFormError(requestError.response?.data?.error?.message || 'Unable to save the transaction.')
     } finally {
+      submitting.current = false
       setPending(false)
     }
   }

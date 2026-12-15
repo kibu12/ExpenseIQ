@@ -7,7 +7,9 @@ export function rupeesToPaise(value) {
 }
 
 export function paiseToRupees(paise) {
-  if (!Number.isSafeInteger(paise)) return '0.00'
+  if (!Number.isSafeInteger(paise)) {
+    throw new RangeError('Paise amount must be a safe integer.')
+  }
   const absolute = Math.abs(paise)
   const whole = Math.floor(absolute / 100)
   const fraction = String(absolute % 100).padStart(2, '0')
@@ -19,7 +21,9 @@ export function paiseToRupees(paise) {
 }
 
 export function formatCurrency(paise) {
-  if (!Number.isSafeInteger(paise)) return '₹0.00'
+  if (!Number.isSafeInteger(paise)) {
+    throw new RangeError('Paise amount must be a safe integer.')
+  }
   return paise < 0
     ? `-₹${paiseToRupees(Math.abs(paise))}`
     : `₹${paiseToRupees(paise)}`

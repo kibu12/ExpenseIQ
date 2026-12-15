@@ -7,17 +7,7 @@ import { listBudgets } from '../api/budgets'
 import { Alert, Loading } from '../components/Feedback'
 import { formatCurrency } from '../utils/money'
 import { formatDate, toLocalMonthBounds } from '../utils/date'
-import { calculateBudgetUtilisation } from '../utils/budget'
-
-function sumTransactionAmounts(items) {
-  return items.reduce((sum, item) => {
-    const next = sum + item.amountPaise
-    if (!Number.isSafeInteger(next)) {
-      throw new RangeError('Dashboard totals exceed the safe integer range.')
-    }
-    return next
-  }, 0)
-}
+import { addSafePaise, calculateBudgetUtilisation } from '../utils/budget'
 
 export default function Dashboard() {
   const navigate = useNavigate()
@@ -67,8 +57,8 @@ export default function Dashboard() {
   let budgetUtilisation, totalIncome, totalExpenses
   try {
     budgetUtilisation = calculateBudgetUtilisation(expenses, budgets)
-    totalIncome = sumTransactionAmounts(income)
-    totalExpenses = sumTransactionAmounts(expenses)
+    totalIncome = income.reduce((sum, item) => addSafePaise(sum, item.amountPaise), 0)
+    totalExpenses = expenses.reduce((sum, item) => addSafePaise(sum, item.amountPaise), 0)
   } catch (calculationError) {
     if (!(calculationError instanceof RangeError)) throw calculationError
     return <Alert>Dashboard totals exceed the safe integer range and cannot be displayed.</Alert>
@@ -79,10 +69,10 @@ export default function Dashboard() {
     : 'No budget'
 
   const categoryTotals = expenses.reduce((groups, item) => {
-    groups[item.category] = (groups[item.category] || 0) + item.amountPaise
+    groups.set(item.category, addSafePaise(groups.get(item.category) || 0, item.amountPaise))
     return groups
-  }, {})
-  const categoryData = Object.entries(categoryTotals)
+  }, new Map())
+  const categoryData = [...categoryTotals]
     .map(([name, value]) => ({ name, value }))
     .sort((a, b) => b.value - a.value)
 

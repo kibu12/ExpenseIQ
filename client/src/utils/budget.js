@@ -1,7 +1,11 @@
-function addPaise(sum, amount) {
+export function addSafePaise(sum, amount) {
   const next = sum + amount
-  if (!Number.isSafeInteger(next)) {
-    throw new RangeError('Budget totals exceed the safe integer range.')
+  if (
+    !Number.isSafeInteger(sum)
+    || !Number.isSafeInteger(amount)
+    || !Number.isSafeInteger(next)
+  ) {
+    throw new RangeError('Financial totals exceed the safe integer range.')
   }
   return next
 }
@@ -18,7 +22,7 @@ export function calculateBudgetUtilisation(expenses, budgets) {
   )
   const totalAllocatedPaise = budgets.reduce((sum, budget) => {
     if (!Number.isSafeInteger(budget.limitPaise) || budget.limitPaise <= 0) return sum
-    return addPaise(sum, budget.limitPaise)
+    return addSafePaise(sum, budget.limitPaise)
   }, 0)
   const actualPaise = expenses.reduce((sum, transaction) => {
     if (
@@ -29,7 +33,7 @@ export function calculateBudgetUtilisation(expenses, budgets) {
     ) {
       return sum
     }
-    return addPaise(sum, transaction.amountPaise)
+    return addSafePaise(sum, transaction.amountPaise)
   }, 0)
 
   if (!Number.isSafeInteger(totalAllocatedPaise) || totalAllocatedPaise <= 0) {
