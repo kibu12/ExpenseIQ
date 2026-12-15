@@ -3,15 +3,7 @@ import { loginRequest, profileRequest, registerRequest } from '../api/auth'
 import { AuthContext } from './auth'
 
 export function AuthProvider({ children }) {
-  const [user, setUser] = useState(() => {
-    try {
-      const saved = sessionStorage.getItem('expenseiq_user')
-      return saved ? JSON.parse(saved) : null
-    } catch {
-      sessionStorage.removeItem('expenseiq_user')
-      return null
-    }
-  })
+  const [user, setUser] = useState(null)
   const [token, setToken] = useState(() => sessionStorage.getItem('expenseiq_token'))
   const [loading, setLoading] = useState(Boolean(token))
 
@@ -33,18 +25,19 @@ export function AuthProvider({ children }) {
     let ignore = false
     const restore = async () => {
       if (!token) {
+        sessionStorage.removeItem('expenseiq_user')
         setLoading(false)
         return
       }
       setLoading(true)
       try {
         const data = await profileRequest()
-        if (!ignore) {
+        if (!ignore && sessionStorage.getItem('expenseiq_token') === token) {
           sessionStorage.setItem('expenseiq_user', JSON.stringify(data.user))
           setUser(data.user)
         }
       } catch {
-        if (!ignore) logout()
+        if (!ignore && sessionStorage.getItem('expenseiq_token') === token) logout()
       } finally {
         if (!ignore) setLoading(false)
       }

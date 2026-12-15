@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { useRef, useState } from 'react'
 import { Eye, EyeOff } from 'lucide-react'
 import { Link, useLocation, useNavigate } from 'react-router-dom'
 import AuthLayout from '../components/AuthLayout'
@@ -14,22 +14,27 @@ export default function Login() {
   const [errors, setErrors] = useState({})
   const [apiError, setApiError] = useState('')
   const [pending, setPending] = useState(false)
+  const submitting = useRef(false)
 
   const submit = async (event) => {
     event.preventDefault()
+    if (submitting.current) return
+    const email = form.email.trim().toLowerCase()
     const next = {}
-    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email)) next.email = 'Enter a valid email address.'
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) next.email = 'Enter a valid email address.'
     if (!form.password) next.password = 'Enter your password.'
     setErrors(next)
     setApiError('')
     if (Object.keys(next).length) return
+    submitting.current = true
     setPending(true)
     try {
-      await login({ email: form.email.trim().toLowerCase(), password: form.password })
+      await login({ email, password: form.password })
       navigate(location.state?.from?.pathname || '/dashboard', { replace: true })
     } catch (error) {
       setApiError(error.response?.data?.error?.message || 'Unable to log in. Check your connection and try again.')
     } finally {
+      submitting.current = false
       setPending(false)
     }
   }

@@ -10,7 +10,7 @@ async function startServer() {
     const config = validateEnvironment()
     await connectDB(config.mongodbUri)
 
-    server = app.listen(config.port, () => {
+    server = app.listen(config.port, process.env.HOST, () => {
       console.log(`ExpenseIQ API running on port ${config.port}`)
     })
 

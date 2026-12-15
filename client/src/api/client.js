@@ -6,6 +6,7 @@ export const api = axios.create({
 })
 
 api.interceptors.request.use((config) => {
+  if (config.skipSession) return config
   const token = sessionStorage.getItem('expenseiq_token')
   if (token) config.headers.Authorization = `Bearer ${token}`
   return config
@@ -14,7 +15,9 @@ api.interceptors.request.use((config) => {
 api.interceptors.response.use(
   (response) => response,
   (error) => {
-    if (error.response?.status === 401) {
+    const token = sessionStorage.getItem('expenseiq_token')
+    if (error.response?.status === 401 && token
+      && !error.config?.skipSession && error.config?.headers?.get('Authorization') === `Bearer ${token}`) {
       sessionStorage.removeItem('expenseiq_token')
       sessionStorage.removeItem('expenseiq_user')
       window.dispatchEvent(new Event('expenseiq:unauthorized'))
