@@ -17,3 +17,18 @@ body {
   min-width: 320px;
   min-height: 100vh;
 }
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+}
+
+button,
+a,
+input,
+select,
+textarea {
+  -webkit-tap-highlight-color: transparent;
+}
