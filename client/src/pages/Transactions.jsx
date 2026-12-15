@@ -1,10 +1,11 @@
 import { useEffect, useRef, useState } from 'react'
-import { Edit3, Plus, Trash2 } from 'lucide-react'
+import { ArrowDownRight, ArrowUpRight, Edit3, Plus, Trash2 } from 'lucide-react'
 import { createTransaction, deleteTransaction, listTransactions, updateTransaction } from '../api/transactions'
+import EmptyState from '../components/EmptyState'
 import { Alert, Loading } from '../components/Feedback'
 import Modal from '../components/Modal'
 import { formatDate, toDateInput } from '../utils/date'
-import { formatCurrency, rupeesToPaise } from '../utils/money'
+import { formatCurrency, paiseToRupees, rupeesToPaise } from '../utils/money'
 
 const emptyForm = {
   title: '',
@@ -20,10 +21,14 @@ export default function Transactions() {
   const [pagination, setPagination] = useState({ page: 1, totalPages: 1, total: 0 })
   const [filters, setFilters] = useState({ type: '', category: '', startDate: '', endDate: '' })
   const [page, setPage] = useState(1)
+  const [retry, setRetry] = useState(0)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [modalOpen, setModalOpen] = useState(false)
   const [editing, setEditing] = useState(null)
+  const [deleteTarget, setDeleteTarget] = useState(null)
+  const [deletePending, setDeletePending] = useState(false)
+  const [deleteError, setDeleteError] = useState('')
   const [form, setForm] = useState(emptyForm)
   const [formError, setFormError] = useState('')
   const [pending, setPending] = useState(false)
@@ -53,11 +58,11 @@ export default function Transactions() {
     }
     load()
     return () => { ignore = true }
-  }, [page, filters])
+  }, [page, filters, retry])
 
   const openCreate = () => {
     setEditing(null)
-    setForm(emptyForm)
+    setForm({ ...emptyForm, date: toDateInput(new Date()) })
     setFormError('')
     setModalOpen(true)
   }
@@ -66,7 +71,7 @@ export default function Transactions() {
     setEditing(item)
     setForm({
       title: item.title,
-      amountRupees: (item.amountPaise / 100).toFixed(2),
+      amountRupees: paiseToRupees(item.amountPaise),
       type: item.type,
       category: item.category,
       description: item.description || '',
@@ -108,114 +113,180 @@ export default function Transactions() {
     }
   }
 
-  const remove = async (item) => {
-    if (!window.confirm(`Delete "${item.title}"?`)) return
+  const confirmDelete = async () => {
+    if (!deleteTarget || deletePending) return
+    setDeletePending(true)
+    setDeleteError('')
     try {
-      await deleteTransaction(item._id)
+      await deleteTransaction(deleteTarget._id)
+      setDeleteTarget(null)
+      setPage(1)
       setFilters({ ...filters })
     } catch (requestError) {
-      setError(requestError.response?.data?.error?.message || 'Unable to delete the transaction.')
+      setDeleteError(requestError.response?.data?.error?.message || 'Unable to delete the transaction.')
+    } finally {
+      setDeletePending(false)
     }
   }
 
-  const inputClass = 'mt-1.5 w-full rounded-lg border border-slate-300 px-3 py-2.5 text-sm outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-100'
   return (
     <div>
-      <div className="flex items-center justify-between">
+      <header className="flex flex-col gap-5 sm:flex-row sm:items-end sm:justify-between">
         <div>
-          <h1 className="text-2xl font-semibold tracking-tight text-slate-950">Transactions</h1>
-          <p className="mt-1 text-sm text-slate-500">{pagination.total} records</p>
+          <p className="eyebrow">Your activity</p>
+          <h1 className="page-title mt-2">Transactions</h1>
+          <p className="page-description">{pagination.total} records in your account.</p>
         </div>
-        <button type="button" onClick={openCreate} className="inline-flex items-center gap-2 rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white">
-          <Plus size={18} /> <span className="hidden sm:inline">Add transaction</span>
+        <button type="button" onClick={openCreate} className="button-primary self-start sm:self-auto">
+          <Plus size={18} aria-hidden="true" /> Add transaction
         </button>
-      </div>
+      </header>
 
-      <div className="mt-6 grid gap-3 rounded-xl border border-slate-200 bg-white p-4 sm:grid-cols-2 lg:grid-cols-[150px_1fr_1fr_1fr]">
-        <label className="text-xs font-medium text-slate-600">Type
-          <select value={filters.type} onChange={(e) => { setPage(1); setFilters({ ...filters, type: e.target.value }) }} className={inputClass}>
-            <option value="">All types</option><option value="income">Income</option><option value="expense">Expense</option>
-          </select>
-        </label>
-        <label className="text-xs font-medium text-slate-600">Category
-          <input value={filters.category} onChange={(e) => { setPage(1); setFilters({ ...filters, category: e.target.value }) }} className={inputClass} placeholder="e.g. food" />
-        </label>
-        <label className="text-xs font-medium text-slate-600">From
-          <input type="date" value={filters.startDate} onChange={(e) => { setPage(1); setFilters({ ...filters, startDate: e.target.value }) }} className={inputClass} />
-        </label>
-        <label className="text-xs font-medium text-slate-600">To
-          <input type="date" value={filters.endDate} onChange={(e) => { setPage(1); setFilters({ ...filters, endDate: e.target.value }) }} className={inputClass} />
-        </label>
-      </div>
+      <section className="surface-panel mt-7 p-4 sm:p-5" aria-label="Filter transactions">
+        <div className="mb-4 flex items-center justify-between gap-3">
+          <div>
+            <p className="eyebrow">Find an entry</p>
+            <h2 className="mt-1 text-sm font-semibold text-ink">Filters</h2>
+          </div>
+          <button
+            type="button"
+            className="button-quiet text-xs"
+            onClick={() => {
+              setPage(1)
+              setFilters({ type: '', category: '', startDate: '', endDate: '' })
+            }}
+          >
+            Clear filters
+          </button>
+        </div>
+        <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <label className="field-label">Type
+            <select value={filters.type} onChange={(event) => { setPage(1); setFilters({ ...filters, type: event.target.value }) }} className="field-control">
+              <option value="">All types</option>
+              <option value="income">Income</option>
+              <option value="expense">Expense</option>
+            </select>
+          </label>
+          <label className="field-label">Category
+            <input value={filters.category} onChange={(event) => { setPage(1); setFilters({ ...filters, category: event.target.value }) }} className="field-control" placeholder="e.g. food" />
+          </label>
+          <label className="field-label">From
+            <input type="date" value={filters.startDate} onChange={(event) => { setPage(1); setFilters({ ...filters, startDate: event.target.value }) }} className="field-control numeric" />
+          </label>
+          <label className="field-label">To
+            <input type="date" value={filters.endDate} onChange={(event) => { setPage(1); setFilters({ ...filters, endDate: event.target.value }) }} className="field-control numeric" />
+          </label>
+        </div>
+      </section>
 
-      <div className="mt-5 overflow-hidden rounded-xl border border-slate-200 bg-white">
-        {error && <div className="p-4"><Alert>{error}</Alert></div>}
-        {loading ? <Loading /> : items.length ? (
-          <div className="divide-y divide-slate-100">
+      {error && (
+        <div className="mt-5 space-y-3">
+          <Alert>{error}</Alert>
+          <button type="button" className="button-secondary" onClick={() => setRetry((value) => value + 1)}>Try again</button>
+        </div>
+      )}
+      <section className="surface-panel mt-5 overflow-hidden" aria-label="Transaction list">
+        {loading ? <Loading label="Loading transactions..." /> : error ? null : items.length ? (
+          <div className="divide-y divide-border" role="list">
             {items.map((item) => (
-              <div key={item._id} className="flex items-center gap-3 px-4 py-4 sm:px-5">
+              <div key={item._id} role="listitem" className="flex min-w-0 items-center gap-3 px-4 py-4 sm:gap-4 sm:px-6 sm:py-5">
+                <span className={`flex size-10 shrink-0 items-center justify-center rounded-full ${item.type === 'income' ? 'bg-forest-soft text-income' : 'bg-expense/10 text-expense'}`} aria-hidden="true">
+                  {item.type === 'income' ? <ArrowUpRight size={18} /> : <ArrowDownRight size={18} />}
+                </span>
                 <div className="min-w-0 flex-1">
-                  <p className="truncate text-sm font-semibold text-slate-900">{item.title}</p>
-                  <p className="mt-1 text-xs text-slate-500">{formatDate(item.transactionDate)} · <span className="capitalize">{item.category}</span></p>
+                  <p className="truncate text-sm font-semibold text-ink">{item.title}</p>
+                  <p className="numeric mt-1 truncate text-[0.68rem] text-muted">{formatDate(item.transactionDate)}</p>
+                  <div className="mt-1.5 flex min-w-0 items-center gap-2">
+                    <span className="shrink-0 rounded-full bg-surface-muted px-2 py-0.5 text-[0.65rem] font-medium capitalize text-secondary">{item.category}</span>
+                    {item.description && <span className="truncate text-xs text-muted">{item.description}</span>}
+                  </div>
                 </div>
-                <div className="text-right">
-                  <p className={`text-sm font-semibold ${item.type === 'income' ? 'text-emerald-700' : 'text-slate-950'}`}>
+                <div className="shrink-0 text-right">
+                  <p className={`numeric text-sm font-semibold ${item.type === 'income' ? 'text-income' : 'text-ink'}`}>
                     {item.type === 'income' ? '+' : '-'}{formatCurrency(item.amountPaise)}
                   </p>
-                  <p className="mt-1 text-xs capitalize text-slate-500">{item.type}</p>
+                  <p className="mt-1 text-xs capitalize text-muted">{item.type}</p>
                 </div>
-                <button type="button" onClick={() => openEdit(item)} className="rounded-lg p-2 text-slate-500 hover:bg-slate-100" aria-label={`Edit ${item.title}`}><Edit3 size={17} /></button>
-                <button type="button" onClick={() => remove(item)} className="rounded-lg p-2 text-slate-500 hover:bg-red-50 hover:text-red-600" aria-label={`Delete ${item.title}`}><Trash2 size={17} /></button>
+                <div className="ml-1 flex shrink-0 items-center">
+                  <button type="button" onClick={() => openEdit(item)} className="button-quiet size-10 p-0" aria-label={`Edit ${item.title}`}>
+                    <Edit3 size={17} aria-hidden="true" />
+                  </button>
+                  <button type="button" onClick={() => { setDeleteError(''); setDeleteTarget(item) }} className="button-quiet size-10 p-0 hover:text-danger" aria-label={`Delete ${item.title}`}>
+                    <Trash2 size={17} aria-hidden="true" />
+                  </button>
+                </div>
               </div>
             ))}
           </div>
-        ) : <Empty label="No transactions match these filters" />}
-        {pagination.totalPages > 1 && (
-          <div className="flex items-center justify-between border-t border-slate-200 px-4 py-3">
-            <button type="button" disabled={page === 1} onClick={() => setPage(page - 1)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:opacity-40">Previous</button>
-            <span className="text-sm text-slate-500">Page {pagination.page} of {pagination.totalPages}</span>
-            <button type="button" disabled={page >= pagination.totalPages} onClick={() => setPage(page + 1)} className="rounded-lg border border-slate-300 px-3 py-2 text-sm disabled:opacity-40">Next</button>
-          </div>
+        ) : (
+          <EmptyState title="No transactions match these filters">
+            Try changing the filters or add a new transaction to get started.
+          </EmptyState>
         )}
-      </div>
+        {!error && !loading && pagination.totalPages > 1 && (
+          <nav className="flex items-center justify-between gap-4 border-t border-border px-4 py-4 sm:px-6" aria-label="Transaction pages">
+            <button type="button" disabled={page === 1} onClick={() => setPage(page - 1)} className="button-secondary">
+              Previous
+            </button>
+            <span className="text-sm tabular-nums text-muted" aria-live="polite">
+              Page {pagination.page} of {pagination.totalPages}
+            </span>
+            <button type="button" disabled={page >= pagination.totalPages} onClick={() => setPage(page + 1)} className="button-secondary">
+              Next
+            </button>
+          </nav>
+        )}
+      </section>
 
       <Modal open={modalOpen} title={editing ? 'Edit transaction' : 'Add transaction'} onClose={() => !pending && setModalOpen(false)}>
         <form onSubmit={submit} className="space-y-4">
           <Alert>{formError}</Alert>
-          <label className="block text-sm font-medium text-slate-700">Title
-            <input value={form.title} onChange={(e) => setForm({ ...form, title: e.target.value })} className={inputClass} />
+          <label htmlFor="transaction-title" className="block field-label">Title
+            <input id="transaction-title" autoFocus value={form.title} onChange={(event) => setForm({ ...form, title: event.target.value })} className="field-control" />
           </label>
           <div className="grid gap-4 sm:grid-cols-2">
-            <label className="block text-sm font-medium text-slate-700">Amount (₹)
-              <input type="number" min="0.01" step="0.01" value={form.amountRupees} onChange={(e) => setForm({ ...form, amountRupees: e.target.value })} className={inputClass} />
+            <label htmlFor="transaction-amount" className="block field-label">Amount (₹)
+              <input id="transaction-amount" type="number" min="0.01" step="0.01" value={form.amountRupees} onChange={(event) => setForm({ ...form, amountRupees: event.target.value })} className="field-control numeric" />
             </label>
-            <label className="block text-sm font-medium text-slate-700">Type
-              <select value={form.type} onChange={(e) => setForm({ ...form, type: e.target.value })} className={inputClass}>
-                <option value="expense">Expense</option><option value="income">Income</option>
+            <label htmlFor="transaction-type" className="block field-label">Type
+              <select id="transaction-type" value={form.type} onChange={(event) => setForm({ ...form, type: event.target.value })} className="field-control">
+                <option value="expense">Expense</option>
+                <option value="income">Income</option>
               </select>
             </label>
           </div>
-          <label className="block text-sm font-medium text-slate-700">Category
-            <input value={form.category} onChange={(e) => setForm({ ...form, category: e.target.value })} className={inputClass} placeholder="Food" />
+          <label htmlFor="transaction-category" className="block field-label">Category
+            <input id="transaction-category" value={form.category} onChange={(event) => setForm({ ...form, category: event.target.value })} className="field-control" placeholder="Food" />
           </label>
-          <label className="block text-sm font-medium text-slate-700">Date
-            <input type="date" value={form.date} onChange={(e) => setForm({ ...form, date: e.target.value })} className={inputClass} />
+          <label htmlFor="transaction-date" className="block field-label">Date
+            <input id="transaction-date" type="date" value={form.date} onChange={(event) => setForm({ ...form, date: event.target.value })} className="field-control numeric" />
           </label>
-          <label className="block text-sm font-medium text-slate-700">Description
-            <textarea value={form.description} onChange={(e) => setForm({ ...form, description: e.target.value })} className={`${inputClass} min-h-20`} />
+          <label htmlFor="transaction-description" className="block field-label">Description
+            <textarea id="transaction-description" value={form.description} onChange={(event) => setForm({ ...form, description: event.target.value })} className="field-control min-h-24 resize-y" />
           </label>
           <div className="flex justify-end gap-3 pt-2">
-            <button type="button" onClick={() => setModalOpen(false)} disabled={pending} className="rounded-lg border border-slate-300 px-4 py-2.5 text-sm font-medium">Cancel</button>
-            <button type="submit" disabled={pending} className="rounded-lg bg-indigo-600 px-4 py-2.5 text-sm font-semibold text-white disabled:opacity-60">
+            <button type="button" onClick={() => setModalOpen(false)} disabled={pending} className="button-secondary">Cancel</button>
+            <button type="submit" disabled={pending} className="button-primary">
               {pending ? 'Saving...' : 'Save'}
             </button>
           </div>
         </form>
       </Modal>
+
+      <Modal open={Boolean(deleteTarget)} title="Delete transaction?" onClose={() => !deletePending && setDeleteTarget(null)}>
+        <div className="space-y-4">
+          <Alert>{deleteError}</Alert>
+          <p className="text-sm leading-6 text-muted">
+            This will permanently remove <span className="font-semibold text-ink">{deleteTarget?.title}</span> from your records.
+          </p>
+          <div className="flex justify-end gap-3">
+            <button type="button" onClick={() => setDeleteTarget(null)} disabled={deletePending} className="button-secondary">Cancel</button>
+            <button type="button" onClick={confirmDelete} disabled={deletePending} className="button-danger">
+              {deletePending ? 'Deleting...' : 'Delete transaction'}
+            </button>
+          </div>
+        </div>
+      </Modal>
     </div>
   )
-}
-
-function Empty({ label }) {
-  return <div className="flex min-h-48 items-center justify-center text-sm text-slate-500">{label}</div>
 }

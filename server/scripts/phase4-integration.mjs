@@ -96,11 +96,13 @@ async function connectBrowser(browser, profilePath, clientOrigin) {
 
   let nextId = 0
   let defaultContext
+  let contextGeneration = 0
   const pending = new Map()
   socket.addEventListener('message', ({ data }) => {
     const message = JSON.parse(data)
     if (message.method === 'Runtime.executionContextCreated' && message.params.context.auxData?.isDefault) {
       defaultContext = message.params.context.uniqueId
+      contextGeneration += 1
     }
     if (message.method === 'Runtime.executionContextsCleared'
       || (message.method === 'Runtime.executionContextDestroyed'
@@ -132,6 +134,7 @@ async function connectBrowser(browser, profilePath, clientOrigin) {
   return {
     command,
     hasContext: () => Boolean(defaultContext),
+    contextGeneration: () => contextGeneration,
     async evaluate(expression, { awaitPromise = false } = {}) {
       for (let attempt = 0; attempt < 20; attempt += 1) {
         try {
@@ -342,6 +345,7 @@ async function verifyTransactions(page, database, apiOrigin, ownerId, token) {
 
   await ui.acceptConfirmations()
   await ui.clickAria('Delete Phase4 groceries')
+  await ui.click('Delete transaction')
   await ui.waitText('No transactions match these filters')
   assert.equal(await database.collection('transactions').findOne({ _id: expense._id, userId }), null)
   await page.command('Page.reload', { ignoreCache: true })
@@ -435,6 +439,7 @@ async function verifyBudgets(page, database, ownerId) {
 
   await ui.acceptConfirmations()
   await ui.clickAria('Delete groceries budget')
+  await ui.click('Delete budget')
   await ui.waitText('No budgets for')
   assert.equal(await database.collection('budgets').findOne({ _id: budget._id, userId }), null)
   await page.command('Page.reload', { ignoreCache: true })
@@ -477,10 +482,23 @@ async function verifyDashboard(page, database, apiOrigin, ownerId, token) {
     userId, category: 'food', month, year, limitPaise: 100_000,
   }))
 
-  const verifyVisibleDashboard = async () => {
-    await ui.waitText('Budget utilisation')
+  const verifyVisibleDashboard = async (label) => {
+    await waitFor(`${label} dashboard summary`, async () => {
+      if (!page.hasContext()) return false
+      try {
+        return await ui.evaluate(() => {
+          const content = document.querySelector('main')?.innerText || ''
+          return /Income\s+₹1,500\.00/.test(content)
+            && /Expenses\s+₹500\.01/.test(content)
+            && /Net balance\s+₹999\.99/.test(content)
+        })
+      } catch (error) {
+        if (/Cannot find .*context|Execution context was destroyed|uniqueContextId not found/i.test(error.message)) return false
+        throw error
+      }
+    })
     const content = await ui.evaluate(() => document.querySelector('main')?.innerText || '')
-    assert.match(content, /Income\s+₹1,500\.00/)
+    assert.match(content, /Income\s+₹1,500\.00/, `${label} dashboard income`)
     assert.match(content, /Expenses\s+₹500\.01/)
     assert.match(content, /Net balance\s+₹999\.99/)
     assert.match(content, /Budget utilisation\s+40%/)
@@ -493,10 +511,52 @@ async function verifyDashboard(page, database, apiOrigin, ownerId, token) {
   }
 
   await ui.click('Dashboard')
-  await verifyVisibleDashboard()
+  await verifyVisibleDashboard('initial')
+  const previousContext = page.contextGeneration()
   await page.command('Page.reload', { ignoreCache: true })
-  await verifyVisibleDashboard()
+  await waitFor('reloaded dashboard execution context', () =>
+    page.hasContext() && page.contextGeneration() > previousContext)
+  await verifyVisibleDashboard('reloaded')
+  for (const width of [375, 768, 1280]) {
+    await page.command('Emulation.setDeviceMetricsOverride', {
+      width, height: 900, deviceScaleFactor: 1, mobile: width === 375,
+    })
+    await waitFor(`dashboard chart resize at ${width}px`, async () => {
+      if (!page.hasContext()) return false
+      return ui.evaluate((expectedWidth) => {
+        const chart = document.querySelector('.recharts-wrapper')
+        return chart && chart.getBoundingClientRect().width > 0
+          && chart.getBoundingClientRect().width <= expectedWidth
+      }, width)
+    })
+    const dimensions = await ui.evaluate(() => ({
+      viewport: document.documentElement.clientWidth,
+      document: document.documentElement.scrollWidth,
+      overflowers: [...document.querySelectorAll('body *')]
+        .map((element) => {
+          const rect = element.getBoundingClientRect()
+          return {
+            tag: element.tagName,
+            className: typeof element.className === 'string' ? element.className : '',
+            text: element.textContent.trim().slice(0, 40),
+            left: Math.round(rect.left),
+            right: Math.round(rect.right),
+            width: Math.round(rect.width),
+          }
+        })
+        .filter((element) => element.width > 0 && (element.left < 0 || element.right > document.documentElement.clientWidth + 1))
+        .slice(0, 8),
+    }))
+    assert.ok(
+      dimensions.document <= dimensions.viewport,
+      `Dashboard overflows horizontally at ${width}px (${dimensions.document}px document): ${JSON.stringify(dimensions.overflowers)}`,
+    )
+  }
+  await page.command('Emulation.setDeviceMetricsOverride', {
+    width: 1280, height: 900, deviceScaleFactor: 1, mobile: false,
+  })
   console.log('Dashboard: persisted fixtures produced income ₹1,500.00, expenses ₹500.01, net ₹999.99, food ₹400.00, transport ₹100.00, constructor ₹0.01, and 40% food-budget utilisation before and after reload.')
+  console.log('Responsive layout: dashboard showed no horizontal overflow at 375px, 768px, or 1280px.')
 
   await database.collection('budgets').updateOne(
     { userId, category: 'food', month, year },
@@ -549,6 +609,31 @@ async function verifyDashboard(page, database, apiOrigin, ownerId, token) {
     delete window.__expenseIqOriginalAdapter
   })
   console.log('Dashboard: allocation and overall expense overflows withheld all totals; simulated API failure showed an error without stale financial summaries.')
+}
+
+async function verifyMobileNavigation(page) {
+  const ui = browserActions(page)
+  await page.command('Emulation.setDeviceMetricsOverride', {
+    width: 375, height: 812, deviceScaleFactor: 1, mobile: true,
+  })
+  await ui.clickAria('Open menu')
+  assert.equal(await ui.evaluate(() => Boolean(document.querySelector('[aria-label="Mobile navigation"]'))), true)
+  for (const [label, expectedText] of [['Transactions', 'Transactions'], ['Budgets', 'Budgets']]) {
+    await ui.evaluate((route) => {
+      const menu = document.querySelector('[aria-label="Mobile navigation"]')
+      const link = [...menu.querySelectorAll('a')].find((item) => item.textContent.trim() === route)
+      if (!link) throw new Error(`Mobile navigation link unavailable: ${route}`)
+      link.click()
+    }, label)
+    await ui.waitText(expectedText)
+    const dimensions = await ui.evaluate(() => ({
+      viewport: document.documentElement.clientWidth,
+      document: document.documentElement.scrollWidth,
+    }))
+    assert.ok(dimensions.document <= dimensions.viewport, `${label} overflows horizontally on mobile.`)
+    if (expectedText === 'Transactions') await ui.clickAria('Open menu')
+  }
+  console.log('Responsive navigation: mobile menu navigated to Transactions and Budgets without horizontal overflow.')
 }
 
 async function verifyAuthorisation(database, apiOrigin, ownerId, ownerToken) {
@@ -837,6 +922,9 @@ async function run() {
       `--user-data-dir=${profilePath}`, clientOrigin,
     ])
     page = await connectBrowser(browser, profilePath, clientOrigin)
+    await page.command('Emulation.setDeviceMetricsOverride', {
+      width: 1280, height: 900, deviceScaleFactor: 1, mobile: false,
+    })
     await waitFor('the React login page', async () => {
       if (!page.hasContext()) return false
       try {
@@ -853,6 +941,7 @@ async function run() {
     await verifyTransactions(page, database, apiOrigin, owner.ownerId, owner.token)
     await verifyBudgets(page, database, owner.ownerId)
     await verifyDashboard(page, database, apiOrigin, owner.ownerId, owner.token)
+    await verifyMobileNavigation(page)
     await verifyAuthorisation(database, apiOrigin, owner.ownerId, owner.token)
     await verifyAuthRateLimiting(database, apiOrigin)
   } finally {
